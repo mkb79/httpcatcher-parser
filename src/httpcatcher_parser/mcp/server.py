@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 from pathlib import Path
 from typing import Any
 
 from mcp.server import Server
-from mcp.types import Tool, TextContent
+from mcp.types import TextContent, Tool
 
 from .database import Database
 from .detail_fetcher import DetailFetcher, DetailLevel
@@ -20,7 +22,6 @@ from .query_engine import (
     SearchFilters,
     TimeRange,
 )
-from ..hc_parser import HttpCatcherScanner
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -41,9 +42,7 @@ class HttpCatcherMCPServer:
 
         # Check database exists
         if not self.db_path.exists():
-            raise FileNotFoundError(
-                f"Database not found: {self.db_path}. Run 'hc-mcp init' first."
-            )
+            raise FileNotFoundError(f"Database not found: {self.db_path}. Run 'hc-mcp init' first.")
 
         logger.info(f"MCP server initialized with database: {self.db_path}")
         self._register_handlers()
@@ -174,7 +173,7 @@ class HttpCatcherMCPServer:
                             },
                             "body_search": {
                                 "type": "string",
-                                "description": "Search in request/response bodies",
+                                "description": "Search the first 500 bytes of each indexed body",
                             },
                             "body_in_request": {
                                 "type": "boolean",
@@ -194,11 +193,13 @@ class HttpCatcherMCPServer:
                             "limit": {
                                 "type": "integer",
                                 "default": 10,
-                                "description": "Max results (default: 10 for context efficiency)",
+                                "minimum": 1,
+                                "description": "Maximum results per page",
                             },
                             "offset": {
                                 "type": "integer",
                                 "default": 0,
+                                "minimum": 0,
                                 "description": "Skip N results",
                             },
                             "sort_by": {
@@ -300,8 +301,8 @@ class HttpCatcherMCPServer:
                             },
                             "max_body_size": {
                                 "type": "integer",
-                                "default": 2000,
-                                "description": "Max body bytes to return (0=preview only, null=unlimited)",
+                                "minimum": 0,
+                                "description": "Maximum bytes per body. Defaults to 2000 in truncated mode. Zero selects the preview.",
                             },
                             "body_format": {
                                 "type": "string",
@@ -446,32 +447,22 @@ class HttpCatcherMCPServer:
         @self.server.call_tool()
         async def call_tool(name: str, arguments: Any) -> list[Any]:
             """Handle tool calls."""
-            try:
-                if name == "search_requests":
-                    return await self._search_requests(arguments)
-                elif name == "get_request_details":
-                    return await self._get_request_details(arguments)
-                elif name == "get_stats":
-                    return await self._get_stats(arguments)
-                elif name == "list_files":
-                    return await self._list_files(arguments)
-                elif name == "get_available_keys":
-                    return await self._get_available_keys(arguments)
-                elif name == "autocomplete_key":
-                    return await self._autocomplete_key(arguments)
-                elif name == "index_file":
-                    return await self._index_file(arguments)
-                else:
-                    raise ValueError(f"Unknown tool: {name}")
-            except Exception as e:
-                logger.error(f"Error calling tool {name}: {e}", exc_info=True)
-                import json
-
-                return [
-                    TextContent(
-                        type="text", text=json.dumps({"error": str(e)}, indent=2)
-                    )
-                ]
+            if name == "search_requests":
+                return await self._search_requests(arguments)
+            elif name == "get_request_details":
+                return await self._get_request_details(arguments)
+            elif name == "get_stats":
+                return await self._get_stats(arguments)
+            elif name == "list_files":
+                return await self._list_files(arguments)
+            elif name == "get_available_keys":
+                return await self._get_available_keys(arguments)
+            elif name == "autocomplete_key":
+                return await self._autocomplete_key(arguments)
+            elif name == "index_file":
+                return await self._index_file(arguments)
+            else:
+                raise ValueError(f"Unknown tool: {name}")
 
     async def _search_requests(self, args: dict) -> list[TextContent]:
         """Handle search_requests tool."""
@@ -490,17 +481,15 @@ class HttpCatcherMCPServer:
             body_in_request=args.get("body_in_request", True),
             body_in_response=args.get("body_in_response", True),
             file_ids=args.get("file_ids"),
-            limit=args.get("limit", 100),
+            limit=args.get("limit", 10),
             offset=args.get("offset", 0),
             sort_by=args.get("sort_by", "req_timestamp"),
             sort_desc=args.get("sort_desc", True),
         )
 
         # Time range
-        if args.get("time_start") or args.get("time_end"):
-            filters.time_range = TimeRange(
-                start=args.get("time_start"), end=args.get("time_end")
-            )
+        if "time_start" in args or "time_end" in args:
+            filters.time_range = TimeRange(start=args.get("time_start"), end=args.get("time_end"))
 
         # Header filters
         if args.get("headers"):
@@ -540,8 +529,7 @@ class HttpCatcherMCPServer:
         elif field_preset == "minimal":
             # Essential fields only (85% reduction)
             results = [
-                {k: r[k] for k in ["id", "method", "url", "status_code"] if k in r}
-                for r in results
+                {k: r[k] for k in ["id", "method", "url", "status_code"] if k in r} for r in results
             ]
         elif field_preset == "standard":
             # Add host, path, content types
@@ -580,15 +568,11 @@ class HttpCatcherMCPServer:
             results = [{k: r[k] for k in custom_fields if k in r} for r in results]
         # else: full - keep all fields
 
-        import json
-
         # Add pagination hints for easier navigation
         has_more = (filters.offset + len(results)) < total
         next_offset = filters.offset + len(results) if has_more else None
         current_page = (filters.offset // filters.limit) + 1 if filters.limit > 0 else 1
-        total_pages = (
-            (total + filters.limit - 1) // filters.limit if filters.limit > 0 else 1
-        )
+        total_pages = (total + filters.limit - 1) // filters.limit if filters.limit > 0 else 1
 
         result_data = {
             "total": total,
@@ -618,102 +602,46 @@ class HttpCatcherMCPServer:
             "response_only": DetailLevel.RESPONSE_ONLY,
             "full": DetailLevel.FULL,
         }
-        detail_level = level_map.get(
-            args.get("detail_level", "summary"), DetailLevel.METADATA
-        )
+        detail_level = level_map.get(args.get("detail_level", "summary"), DetailLevel.METADATA)
 
-        # Use async database connection
-        async with Database(self.db_path) as db:
-            fetcher = DetailFetcher(db)
-            details = await fetcher.get_request_details(request_id, detail_level)
-
-        if not details:
-            import json
-
-            return [
-                TextContent(
-                    type="text",
-                    text=json.dumps(
-                        {"error": f"Request not found: {request_id}"}, indent=2
-                    ),
-                )
-            ]
-
-        # Apply context optimizations
         body_format = args.get("body_format", "truncated")
-        max_body_size = args.get("max_body_size", 2000)
-        include_headers = args.get("include_headers", True)
-        include_cookies = args.get("include_cookies", True)
+        match body_format:
+            case "full":
+                limit = args.get("max_body_size")
+            case "truncated":
+                limit = args.get("max_body_size", 2000)
+            case _:
+                limit = 0
 
-        # Post-process headers/cookies removal
-        if not include_headers:
-            if "request" in details:
-                details["request"].pop("headers", None)
-            if "response" in details:
-                details["response"].pop("headers", None)
+        async with Database(self.db_path) as db:
+            details = await DetailFetcher(db).get_request_details(
+                request_id, detail_level, body_limit=limit
+            )
+        if details is None:
+            raise ValueError(f"Request not found: {request_id}")
 
-        if not include_cookies:
-            if "request" in details:
-                details["request"].pop("cookies", None)
-            if "response" in details:
-                details["response"].pop("cookies", None)
-
-        # Post-process body truncation/format
-        for side in ["request", "response"]:
-            if side in details:
-                self._process_body(details[side], body_format, max_body_size)
-
-        # Convert bytes to base64 for JSON serialization
-        def make_json_safe(obj):
-            if isinstance(obj, bytes):
-                import base64
-
-                # Truncate if needed
-                if max_body_size and len(obj) > max_body_size:
-                    obj = obj[:max_body_size]
-                return {
+        for name in ("request", "response"):
+            if name not in details:
+                continue
+            side = details[name]
+            if not args.get("include_headers", True):
+                side.pop("headers", None)
+            if not args.get("include_cookies", True):
+                side.pop("cookies", None)
+            if body_format in ("none", "size_only") or limit != 0:
+                side.pop("body_preview", None)
+            if (body := side.get("body")) is not None:
+                truncated = len(body) < side["body_size"]
+                side["body"] = {
                     "_type": "base64",
-                    "data": base64.b64encode(obj).decode("ascii"),
-                    "_truncated": True
-                    if max_body_size and len(obj) >= max_body_size
-                    else False,
+                    "data": base64.b64encode(body).decode("ascii"),
+                    "_truncated": truncated,
                 }
-            elif isinstance(obj, dict):
-                return {k: make_json_safe(v) for k, v in obj.items()}
-            elif isinstance(obj, list):
-                return [make_json_safe(item) for item in obj]
-            return obj
+                if truncated:
+                    side["body_truncated"] = True
+                    side["body_full_size"] = side["body_size"]
 
-        import json
-
-        return [
-            TextContent(type="text", text=json.dumps(make_json_safe(details), indent=2))
-        ]
-
-    def _process_body(self, side_details: dict, body_format: str, max_body_size: int):
-        """Process body according to format and size constraints."""
-        if body_format == "none":
-            # Remove all body content
-            side_details.pop("body", None)
-            side_details.pop("body_preview", None)
-        elif body_format == "size_only":
-            # Keep only size info
-            side_details.pop("body", None)
-            side_details.pop("body_preview", None)
-            # body_size already present
-        elif body_format == "preview":
-            # Keep only preview, remove full body
-            side_details.pop("body", None)
-            # body_preview already present
-        elif body_format == "truncated" and max_body_size:
-            # Truncate body to max_body_size
-            if "body" in side_details:
-                body = side_details["body"]
-                if isinstance(body, bytes) and len(body) > max_body_size:
-                    side_details["body"] = body[:max_body_size]
-                    side_details["body_truncated"] = True
-                    side_details["body_full_size"] = len(body)
-        # elif body_format == "full": keep as is
+        return [TextContent(type="text", text=json.dumps(details, indent=2))]
 
     async def _get_stats(self, args: dict) -> list[TextContent]:
         """Handle get_stats tool with context optimization."""
@@ -746,8 +674,6 @@ class HttpCatcherMCPServer:
             if not include_time_range:
                 stats.pop("time_range", None)
 
-        import json
-
         return [TextContent(type="text", text=json.dumps(stats, indent=2))]
 
     async def _list_files(self, args: dict) -> list[TextContent]:
@@ -768,8 +694,6 @@ class HttpCatcherMCPServer:
         else:  # date
             files.sort(key=lambda f: f["indexed_at"], reverse=True)
 
-        import json
-
         return [TextContent(type="text", text=json.dumps(files, indent=2))]
 
     async def _get_available_keys(self, args: dict) -> list[TextContent]:
@@ -780,8 +704,6 @@ class HttpCatcherMCPServer:
         async with Database(self.db_path) as db:
             engine = QueryEngine(db)
             keys = await engine.get_available_keys(key_type)
-
-        import json
 
         return [TextContent(type="text", text=json.dumps(keys, indent=2))]
 
@@ -796,8 +718,6 @@ class HttpCatcherMCPServer:
             engine = QueryEngine(db)
             keys = await engine.autocomplete_key(prefix, key_type, limit)
 
-        import json
-
         return [TextContent(type="text", text=json.dumps(keys, indent=2))]
 
     async def _index_file(self, args: dict) -> list[TextContent]:
@@ -805,29 +725,15 @@ class HttpCatcherMCPServer:
         file_path = Path(args["file_path"])
         force_reindex = args.get("force_reindex", False)
 
-        scanner = HttpCatcherScanner.default()
-
         # Use async database connection
         async with Database(self.db_path) as db:
-            indexer = Indexer(db, scanner)
-
-            try:
-                result = await indexer.index_file(file_path, force_reindex)
-                import json
-
-                return [TextContent(type="text", text=json.dumps(result, indent=2))]
-            except Exception as e:
-                import json
-
-                return [
-                    TextContent(
-                        type="text", text=json.dumps({"error": str(e)}, indent=2)
-                    )
-                ]
+            result = await Indexer(db).index_file(file_path, force_reindex)
+        return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
     def run(self):
         """Run the MCP server (stdio mode)."""
         import asyncio
+
         from mcp.server.stdio import stdio_server
 
         logger.info("Starting HTTP Catcher MCP server in stdio mode")

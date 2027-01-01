@@ -2,33 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 from pathlib import Path
-from typing import Optional
-
-import aiofiles
 
 from .database import Database
 
 
 async def compute_file_hash(file_path: Path) -> str:
-    """Compute SHA256 hash of a file for change detection.
+    """Compute a change fingerprint without blocking the event loop."""
 
-    Args:
-        file_path: Path to file
+    def digest() -> str:
+        with file_path.open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest()
 
-    Returns:
-        Hex-encoded SHA256 hash
-
-    Note:
-        Reads file in chunks for memory efficiency.
-    """
-    sha256 = hashlib.sha256()
-    async with aiofiles.open(file_path, "rb") as f:
-        while chunk := await f.read(8192):
-            sha256.update(chunk)
-    return sha256.hexdigest()
+    return await asyncio.to_thread(digest)
 
 
 class FileTracker:
@@ -42,67 +31,39 @@ class FileTracker:
         """
         self.db = db
 
-    async def add_file(self, file_path: Path) -> int:
-        """Add or update file in tracking table.
-
-        Args:
-            file_path: Path to session file
-
-        Returns:
-            File ID from database
-
-        Raises:
-            FileNotFoundError: If file doesn't exist
-        """
-        if not file_path.exists():
-            raise FileNotFoundError(f"File not found: {file_path}")
-
-        # Compute file metadata
-        file_hash = await compute_file_hash(file_path)
-        file_size = file_path.stat().st_size
-        last_modified = int(file_path.stat().st_mtime)
-        indexed_at = int(time.time())
-
-        # Check if file already exists
+    async def indexed_id(self, file_path: Path, file_hash: str) -> int | None:
+        """Find the exact path and content already in the index."""
         conn = await self.db.connect()
         cursor = await conn.execute(
-            "SELECT id, file_hash FROM session_files WHERE file_path = ?",
-            (str(file_path),),
+            "SELECT id FROM session_files WHERE file_path = ? AND file_hash = ?",
+            (str(file_path), file_hash),
         )
         row = await cursor.fetchone()
+        return row[0] if row else None
 
-        if row:
-            file_id = row[0]
-            existing_hash = row[1]
-
-            # Update if hash changed
-            if existing_hash != file_hash:
-                await conn.execute(
-                    """
-                    UPDATE session_files
-                    SET file_hash = ?, file_size = ?, last_modified = ?,
-                        indexed_at = ?, status = 'active'
-                    WHERE id = ?
-                    """,
-                    (file_hash, file_size, last_modified, indexed_at, file_id),
-                )
-                await conn.commit()
-        else:
-            # Insert new file
-            cursor = await conn.execute(
-                """
-                INSERT INTO session_files
+    async def record_file(self, file_path: Path, file_hash: str) -> int:
+        """Record metadata inside the caller's indexing transaction."""
+        stat = file_path.stat()
+        conn = await self.db.connect()
+        cursor = await conn.execute(
+            """
+            INSERT INTO session_files
                 (file_path, file_hash, file_size, last_modified, indexed_at, status)
-                VALUES (?, ?, ?, ?, ?, 'active')
-                """,
-                (str(file_path), file_hash, file_size, last_modified, indexed_at),
-            )
-            file_id = cursor.lastrowid
-            await conn.commit()
+            VALUES (?, ?, ?, ?, ?, 'active')
+            ON CONFLICT(file_path) DO UPDATE SET
+                file_hash = excluded.file_hash, file_size = excluded.file_size,
+                last_modified = excluded.last_modified, indexed_at = excluded.indexed_at,
+                status = 'active'
+            RETURNING id
+            """,
+            (str(file_path), file_hash, stat.st_size, int(stat.st_mtime), int(time.time())),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            raise RuntimeError("SQLite did not return a file ID")
+        return row[0]
 
-        return file_id
-
-    async def find_duplicate_by_hash(self, file_hash: str) -> Optional[dict]:
+    async def find_duplicate_by_hash(self, file_hash: str) -> dict | None:
         """Check if a file with the same hash already exists.
 
         Args:
@@ -144,10 +105,9 @@ class FileTracker:
         conn = await self.db.connect()
 
         # Count requests before deleting
-        cursor = await conn.execute(
-            "SELECT COUNT(*) FROM requests WHERE file_id = ?", (file_id,)
-        )
+        cursor = await conn.execute("SELECT COUNT(*) FROM requests WHERE file_id = ?", (file_id,))
         row = await cursor.fetchone()
+        assert row is not None  # COUNT(*) always yields a row.
         request_count = row[0]
 
         # Delete file (cascade will handle requests)
@@ -156,7 +116,7 @@ class FileTracker:
 
         return request_count
 
-    async def get_file_info(self, file_id: int) -> Optional[dict]:
+    async def get_file_info(self, file_id: int) -> dict | None:
         """Get file information.
 
         Args:
@@ -235,7 +195,7 @@ class FileTracker:
 
         return files
 
-    async def resolve_file_id(self, identifier: str | int) -> Optional[int]:
+    async def resolve_file_id(self, identifier: str | int) -> int | None:
         """Resolve file identifier to file ID.
 
         Args:
@@ -249,46 +209,34 @@ class FileTracker:
         # Try as integer ID first
         try:
             file_id = int(identifier)
-            cursor = await conn.execute(
-                "SELECT id FROM session_files WHERE id = ?", (file_id,)
-            )
+            cursor = await conn.execute("SELECT id FROM session_files WHERE id = ?", (file_id,))
             row = await cursor.fetchone()
             return row[0] if row else None
         except ValueError:
             pass
 
-        # Try as filename
-        cursor = await conn.execute(
-            "SELECT id FROM session_files WHERE file_path LIKE ?", (f"%{identifier}",)
-        )
-        row = await cursor.fetchone()
-        return row[0] if row else None
+        # Treat file names literally, including SQLite wildcards such as "_" and "%".
+        path = Path(str(identifier))
+        cursor = await conn.execute("SELECT id, file_path FROM session_files")
+        matches = []
+        async for row in cursor:
+            candidate = Path(row[1])
+            if candidate == path.absolute() or candidate == path:
+                return row[0]
+            if path.name == identifier and candidate.name == identifier:
+                matches.append(row[0])
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous filename {identifier!r}. Use a file ID.")
+        return matches[0] if matches else None
 
-    async def file_needs_reindex(self, file_path: Path) -> bool:
-        """Check if file needs reindexing based on hash.
-
-        Args:
-            file_path: Path to session file
-
-        Returns:
-            True if file has changed or is not tracked
-        """
-        if not file_path.exists():
-            return False
-
-        conn = await self.db.connect()
-        cursor = await conn.execute(
-            "SELECT file_hash FROM session_files WHERE file_path = ?", (str(file_path),)
-        )
-        row = await cursor.fetchone()
-
-        if not row:
-            return True  # Not tracked
-
-        stored_hash = row[0]
-        current_hash = await compute_file_hash(file_path)
-
-        return stored_hash != current_hash
+    async def require_file(self, identifier: str | int) -> dict:
+        """Resolve a file and fail if it disappeared from the index."""
+        file_id = await self.resolve_file_id(identifier)
+        if file_id is not None:
+            info = await self.get_file_info(file_id)
+            if info is not None:
+                return info
+        raise FileNotFoundError(f"File not found in index: {identifier}")
 
     def scan_directory(
         self,
@@ -299,7 +247,7 @@ class FileTracker:
         """Scan directory for HTTP Catcher session files.
 
         HTTP Catcher session files follow the naming pattern:
-        YYYY_MM_DD__HH_MM_SS (e.g., 2024_11_07__16_23_04)
+        YYYY_MM_DD__HH_MM_SS
 
         After copying to sessions directory, they may have .session extension.
 
@@ -326,7 +274,7 @@ class FileTracker:
         Returns:
             Dict with 'orphaned', 'untracked', 'modified' file lists
         """
-        issues = {"orphaned": [], "untracked": [], "modified": []}
+        issues: dict[str, list] = {"orphaned": [], "untracked": [], "modified": []}
 
         conn = await self.db.connect()
 
@@ -380,10 +328,8 @@ class FileTracker:
         conn = await self.db.connect()
 
         # Get all tracked file paths
-        cursor = await conn.execute(
-            "SELECT file_path FROM session_files WHERE status = 'active'"
-        )
-        tracked = set(row[0] async for row in cursor)
+        cursor = await conn.execute("SELECT file_path FROM session_files WHERE status = 'active'")
+        tracked = {row[0] async for row in cursor}
 
         # Scan directories
         untracked = []

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
 
 from .database import Database
 
@@ -23,16 +23,16 @@ class MatchMode(Enum):
 class TimeRange:
     """Time range filter."""
 
-    start: Optional[int] = None  # Unix timestamp
-    end: Optional[int] = None  # Unix timestamp
+    start: int | None = None  # Unix timestamp
+    end: int | None = None  # Unix timestamp
 
 
 @dataclass
 class HeaderFilter:
     """Header filter with key/value matching."""
 
-    key: Optional[str] = None
-    value: Optional[str] = None
+    key: str | None = None
+    value: str | None = None
     match_mode: MatchMode = MatchMode.CONTAINS
     request: bool = True  # True for request headers, False for response
 
@@ -41,8 +41,8 @@ class HeaderFilter:
 class CookieFilter:
     """Cookie filter with key/value matching."""
 
-    key: Optional[str] = None
-    value: Optional[str] = None
+    key: str | None = None
+    value: str | None = None
     match_mode: MatchMode = MatchMode.CONTAINS
     request: bool = True  # True for request cookies, False for response
 
@@ -52,47 +52,45 @@ class SearchFilters:
     """All possible search filters."""
 
     # Basic filters
-    method: Optional[str] = None
-    url: Optional[str] = None
+    method: str | None = None
+    url: str | None = None
     url_match_mode: MatchMode = MatchMode.CONTAINS
-    host: Optional[str] = None
+    host: str | None = None
     host_match_mode: MatchMode = MatchMode.CONTAINS
-    path: Optional[str] = None
+    path: str | None = None
     path_match_mode: MatchMode = MatchMode.CONTAINS
 
     # Status code filters
-    status_codes: Optional[list[int]] = None
-    status_min: Optional[int] = None
-    status_max: Optional[int] = None
+    status_codes: list[int] | None = None
+    status_min: int | None = None
+    status_max: int | None = None
 
     # Content-Type filters
-    req_content_type: Optional[str] = None
-    resp_content_type: Optional[str] = None
-    resp_content_category: Optional[str] = None  # json, image, media, etc.
+    req_content_type: str | None = None
+    resp_content_type: str | None = None
+    resp_content_category: str | None = None  # json, image, media, etc.
 
     # Time range
-    time_range: Optional[TimeRange] = None
+    time_range: TimeRange | None = None
 
     # Header/Cookie filters
     headers: list[HeaderFilter] = field(default_factory=list)
     cookies: list[CookieFilter] = field(default_factory=list)
 
     # Body search
-    body_search: Optional[str] = None  # FTS5 query
+    body_search: str | None = None  # Search indexed previews
     body_in_request: bool = True
     body_in_response: bool = True
 
     # File filter
-    file_ids: Optional[list[int]] = None
+    file_ids: list[int] | None = None
 
     # Pagination
     limit: int = 100
     offset: int = 0
 
     # Sorting
-    sort_by: str = (
-        "req_timestamp"  # req_timestamp, resp_timestamp, duration_ms, status_code
-    )
+    sort_by: str = "req_timestamp"  # req_timestamp, resp_timestamp, duration_ms, status_code
     sort_desc: bool = True
 
 
@@ -159,11 +157,10 @@ class QueryEngine:
         conn = await self.db.connect()
         cursor = await conn.execute(query, params)
         row = await cursor.fetchone()
+        assert row is not None  # An aggregate without GROUP BY always yields a row.
         return row[0]
 
-    def _build_query(
-        self, filters: SearchFilters, count_only: bool = False
-    ) -> tuple[str, list]:
+    def _build_query(self, filters: SearchFilters, count_only: bool = False) -> tuple[str, list]:
         """Build SQL query from filters.
 
         Args:
@@ -223,10 +220,10 @@ class QueryEngine:
 
         # Time range filters
         if filters.time_range:
-            if filters.time_range.start:
+            if filters.time_range.start is not None:
                 where_clauses.append("r.req_timestamp >= ?")
                 params.append(filters.time_range.start)
-            if filters.time_range.end:
+            if filters.time_range.end is not None:
                 where_clauses.append("r.req_timestamp <= ?")
                 params.append(filters.time_range.end)
 
@@ -244,16 +241,16 @@ class QueryEngine:
         for i, cf in enumerate(filters.cookies):
             self._add_cookie_filter(cf, i, where_clauses, params, joins)
 
-        # Body search (FTS5)
+        # Body preview search
         if filters.body_search:
             self._add_body_search(filters, where_clauses, params, joins)
 
         # Build final query
         if count_only:
-            select_clause = "SELECT COUNT(*)"
+            select_clause = "SELECT COUNT(DISTINCT r.id)"
         else:
             select_clause = """
-            SELECT
+            SELECT DISTINCT
                 r.id, r.file_id, r.method, r.url, r.host, r.path, r.status_code,
                 r.req_timestamp, r.resp_timestamp, r.duration_ms,
                 r.req_content_type, r.resp_content_type, r.resp_content_category,
@@ -272,12 +269,20 @@ class QueryEngine:
         # Add sorting and pagination (not for count queries)
         if not count_only:
             # Sorting
+            if filters.sort_by not in {
+                "req_timestamp",
+                "resp_timestamp",
+                "duration_ms",
+                "status_code",
+            }:
+                raise ValueError("Invalid sort column")
             sort_column = f"r.{filters.sort_by}"
             sort_order = "DESC" if filters.sort_desc else "ASC"
             query_parts.append(f"ORDER BY {sort_column} {sort_order}")
 
             # Pagination
-            query_parts.append(f"LIMIT {filters.limit} OFFSET {filters.offset}")
+            query_parts.append("LIMIT ? OFFSET ?")
+            params.extend((filters.limit, filters.offset))
 
         return " ".join(query_parts), params
 
@@ -330,9 +335,7 @@ class QueryEngine:
         if hf.key:
             # Join with header_keys for key lookup
             key_alias = f"hk{index}"
-            joins.append(
-                f"INNER JOIN header_keys {key_alias} ON {key_alias}.id = {alias}.key_id"
-            )
+            joins.append(f"INNER JOIN header_keys {key_alias} ON {key_alias}.id = {alias}.key_id")
             where_clauses.append(f"{key_alias}.name_lower LIKE ?")
             params.append(f"%{hf.key.lower()}%")
 
@@ -360,9 +363,7 @@ class QueryEngine:
         if cf.key:
             # Join with cookie_keys for key lookup
             key_alias = f"ck{index}"
-            joins.append(
-                f"INNER JOIN cookie_keys {key_alias} ON {key_alias}.id = {alias}.key_id"
-            )
+            joins.append(f"INNER JOIN cookie_keys {key_alias} ON {key_alias}.id = {alias}.key_id")
             where_clauses.append(f"{key_alias}.name_lower LIKE ?")
             params.append(f"%{cf.key.lower()}%")
 
@@ -378,9 +379,7 @@ class QueryEngine:
         params: list,
         joins: list[str],
     ):
-        """Add FTS5 body search to query."""
-        # Note: FTS5 virtual table is optional, check if it exists first
-        # For now, use simple LIKE on body previews
+        """Search the indexed previews in the selected directions."""
         body_conditions = []
 
         if filters.body_in_request:
@@ -394,7 +393,7 @@ class QueryEngine:
         if body_conditions:
             where_clauses.append(f"({' OR '.join(body_conditions)})")
 
-    async def get_stats(self, file_id: Optional[int] = None) -> dict:
+    async def get_stats(self, file_id: int | None = None) -> dict:
         """Get database statistics.
 
         Args:
@@ -409,10 +408,27 @@ class QueryEngine:
 
         stats = {}
 
-        # Total requests
-        cursor = await conn.execute(f"SELECT COUNT(*) FROM requests r {where}", params)
+        cursor = await conn.execute(
+            f"""
+            SELECT COUNT(*), MIN(req_timestamp), MAX(req_timestamp),
+                   AVG(duration_ms), MIN(duration_ms), MAX(duration_ms),
+                   SUM(req_body_size), SUM(resp_body_size),
+                   AVG(req_body_size), AVG(resp_body_size)
+            FROM requests r {where}
+            """,
+            params,
+        )
         row = await cursor.fetchone()
+        assert row is not None  # An aggregate without GROUP BY always yields a row.
         stats["total_requests"] = row[0]
+        stats["time_range"] = {"start": row[1], "end": row[2]}
+        stats["duration"] = {"avg_ms": row[3], "min_ms": row[4], "max_ms": row[5]}
+        stats["body_sizes"] = {
+            "total_req_bytes": row[6] or 0,
+            "total_resp_bytes": row[7] or 0,
+            "avg_req_bytes": row[8] or 0,
+            "avg_resp_bytes": row[9] or 0,
+        }
 
         # Requests by method
         cursor = await conn.execute(
@@ -464,96 +480,31 @@ class QueryEngine:
         )
         stats["top_hosts"] = {row[0]: row[1] async for row in cursor}
 
-        # Time range
-        cursor = await conn.execute(
-            f"""
-            SELECT MIN(req_timestamp), MAX(req_timestamp)
-            FROM requests r {where}
-            """,
-            params,
-        )
-        row = await cursor.fetchone()
-        stats["time_range"] = {"start": row[0], "end": row[1]}
-
-        # Average duration
-        cursor = await conn.execute(
-            f"""
-            SELECT AVG(duration_ms), MIN(duration_ms), MAX(duration_ms)
-            FROM requests r
-            {where}
-            """,
-            params,
-        )
-        row = await cursor.fetchone()
-        stats["duration"] = {"avg_ms": row[0], "min_ms": row[1], "max_ms": row[2]}
-
-        # Body sizes
-        cursor = await conn.execute(
-            f"""
-            SELECT
-                SUM(req_body_size), SUM(resp_body_size),
-                AVG(req_body_size), AVG(resp_body_size)
-            FROM requests r {where}
-            """,
-            params,
-        )
-        row = await cursor.fetchone()
-        stats["body_sizes"] = {
-            "total_req_bytes": row[0] or 0,
-            "total_resp_bytes": row[1] or 0,
-            "avg_req_bytes": row[2] or 0,
-            "avg_resp_bytes": row[3] or 0,
-        }
-
         return stats
 
-    async def get_available_keys(self, key_type: str = "header") -> list[dict]:
-        """Get all available header or cookie keys.
-
-        Args:
-            key_type: 'header' or 'cookie'
-
-        Returns:
-            List of key dicts with name and usage count
-        """
-        table = "header_keys" if key_type == "header" else "cookie_keys"
-
+    async def _keys(self, key_type: str, prefix: str = "", limit: int = -1) -> list[dict]:
+        """Count occurrences in the current index, excluding keys from removed requests."""
+        if key_type not in {"header", "cookie"}:
+            raise ValueError("Expected header or cookie")
         conn = await self.db.connect()
         cursor = await conn.execute(
             f"""
-            SELECT name, usage_count
-            FROM {table}
-            ORDER BY usage_count DESC
-            """
-        )
-
-        return [{"name": row[0], "usage_count": row[1]} async for row in cursor]
-
-    async def autocomplete_key(
-        self, prefix: str, key_type: str = "header", limit: int = 20
-    ) -> list[str]:
-        """Autocomplete header or cookie key names.
-
-        Args:
-            prefix: Key name prefix
-            key_type: 'header' or 'cookie'
-            limit: Maximum results
-
-        Returns:
-            List of matching key names
-        """
-        table = "header_keys" if key_type == "header" else "cookie_keys"
-
-        conn = await self.db.connect()
-        cursor = await conn.execute(
-            f"""
-            SELECT name
-            FROM {table}
-            WHERE name_lower LIKE ?
-            ORDER BY usage_count DESC
+            SELECT name,
+                (SELECT COUNT(*) FROM request_{key_type}s WHERE key_id = k.id) +
+                (SELECT COUNT(*) FROM response_{key_type}s WHERE key_id = k.id) AS occurrences
+            FROM {key_type}_keys k
+            WHERE name_lower LIKE ? AND occurrences > 0
+            ORDER BY occurrences DESC, name
             LIMIT ?
             """,
             (f"{prefix.lower()}%", limit),
         )
+        return [{"name": row[0], "usage_count": row[1]} async for row in cursor]
 
-        return [row[0] async for row in cursor]
+    async def get_available_keys(self, key_type: str = "header") -> list[dict]:
+        return await self._keys(key_type)
+
+    async def autocomplete_key(
+        self, prefix: str, key_type: str = "header", limit: int = 20
+    ) -> list[str]:
+        return [row["name"] for row in await self._keys(key_type, prefix, limit)]

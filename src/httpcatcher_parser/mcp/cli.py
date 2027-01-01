@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import argparse
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
-from .manage import Manager, DEFAULT_DATA_DIR
 
-
-def main():
+def main() -> None:
     """Main entry point for hc-mcp CLI."""
+    if any(find_spec(name) is None for name in ("mcp", "aiosqlite", "tqdm")):
+        sys.exit(
+            "hc-mcp needs the mcp extra. Run 'uv run --extra mcp hc-mcp --help' from a checkout."
+        )
+    from .manage import DEFAULT_DATA_DIR, Manager
+
     parser = argparse.ArgumentParser(
         prog="hc-mcp", description="HTTP Catcher MCP Server - Management and Query Tool"
     )
@@ -31,9 +36,7 @@ def main():
     # ========================================================================
     # SERVER Command
     # ========================================================================
-    server_parser = subparsers.add_parser(
-        "server", help="Start MCP server (stdio mode)"
-    )
+    server_parser = subparsers.add_parser("server", help="Start MCP server (stdio mode)")
     server_parser.add_argument("--config", type=Path, help="Path to config file")
     server_parser.add_argument(
         "--log-level",
@@ -54,9 +57,7 @@ def main():
     db_sub.add_parser("stats", help="Detailed statistics")
 
     reset_parser = db_sub.add_parser("reset", help="Reset database (delete all data)")
-    reset_parser.add_argument(
-        "--confirm", action="store_true", help="Skip confirmation"
-    )
+    reset_parser.add_argument("--confirm", action="store_true", help="Skip confirmation")
 
     db_sub.add_parser("migrate", help="Run schema migrations")
 
@@ -69,29 +70,21 @@ def main():
     # files list
     list_parser = files_sub.add_parser("list", help="List all session files")
     list_parser.add_argument("--format", choices=["table", "json"], default="table")
-    list_parser.add_argument(
-        "--sort", choices=["name", "date", "size", "requests"], default="date"
-    )
+    list_parser.add_argument("--sort", choices=["name", "date", "size", "requests"], default="date")
 
     # files add
     add_parser = files_sub.add_parser("add", help="Add a session file")
     add_parser.add_argument("path", type=Path, help="Path to session file")
     add_parser.add_argument("--name", help="Custom filename")
     add_group = add_parser.add_mutually_exclusive_group()
-    add_group.add_argument(
-        "--copy", action="store_true", default=True, help="Copy file (default)"
-    )
+    add_group.add_argument("--copy", action="store_true", default=True, help="Copy file (default)")
     add_group.add_argument("--move", action="store_true", help="Move file")
     add_group.add_argument("--link", action="store_true", help="Create symlink")
 
     # files add-dir
-    adddir_parser = files_sub.add_parser(
-        "add-dir", help="Add all session files from directory"
-    )
+    adddir_parser = files_sub.add_parser("add-dir", help="Add all session files from directory")
     adddir_parser.add_argument("directory", type=Path, help="Directory path")
-    adddir_parser.add_argument(
-        "--recursive", action="store_true", help="Scan recursively"
-    )
+    adddir_parser.add_argument("--recursive", action="store_true", help="Scan recursively")
     adddir_parser.add_argument(
         "--pattern",
         default="????_??_??__??_??_??*",
@@ -115,18 +108,12 @@ def main():
 
     # files reindex
     reindex_parser = files_sub.add_parser("reindex", help="Reindex session file(s)")
-    reindex_parser.add_argument(
-        "identifier", nargs="?", help="File ID, filename, or --all"
-    )
+    reindex_parser.add_argument("identifier", nargs="?", help="File ID, filename, or --all")
     reindex_parser.add_argument("--all", action="store_true", help="Reindex all files")
 
     # files check
-    check_parser = files_sub.add_parser(
-        "check", help="Check consistency between DB and filesystem"
-    )
-    check_parser.add_argument(
-        "--fix", action="store_true", help="Automatically fix issues"
-    )
+    check_parser = files_sub.add_parser("check", help="Check consistency between DB and filesystem")
+    check_parser.add_argument("--fix", action="store_true", help="Automatically fix issues")
 
     # ========================================================================
     # SEARCH Commands
@@ -155,9 +142,7 @@ def main():
         action="append",
         help="Filter by session file (file ID, name, or path). Can be specified multiple times.",
     )
-    search_parser.add_argument(
-        "--limit", type=int, default=100, help="Max results (default: 100)"
-    )
+    search_parser.add_argument("--limit", type=int, default=100, help="Max results (default: 100)")
     search_parser.add_argument("--offset", type=int, default=0, help="Skip N results")
     search_parser.add_argument(
         "--format", choices=["table", "json"], default="table", help="Output format"
@@ -181,9 +166,7 @@ def main():
     # ========================================================================
     # KEYS Command
     # ========================================================================
-    keys_parser = subparsers.add_parser(
-        "keys", help="List available header/cookie keys"
-    )
+    keys_parser = subparsers.add_parser("keys", help="List available header/cookie keys")
     keys_parser.add_argument("type", choices=["header", "cookie"], help="Key type")
     keys_parser.add_argument("--prefix", help="Filter by prefix (autocomplete)")
     keys_parser.add_argument("--limit", type=int, default=50, help="Max results")

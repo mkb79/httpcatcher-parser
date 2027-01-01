@@ -1,9 +1,9 @@
 [project]
 name = "httpcatcher-parser"
 version = "0.2.0"
-description = "Parser and HAR exporter for HTTP Catcher session files with optional MCP server."
+description = "Parser and HAR exporter for HTTP Catcher session files with an optional MCP server."
 authors = [{ name = "mkb79", email = "mkb79@hackitall.de" }]
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.16"
 readme = "README.md"
 license = "AGPL-3.0-only"
 keywords = [
@@ -13,41 +13,30 @@ keywords = [
     "network analysis",
     "reverse engineering",
     "MCP",
-    "Model Context Protocol"
+    "Model Context Protocol",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: GNU Affero General Public License v3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
-    "brotli>=1.1.0",
+    "brotli>=1.2.0",
 ]
 
 [project.optional-dependencies]
-# MCP Server Feature
 mcp = [
-    "mcp>=0.9.0",
-    "aiosqlite>=0.19.0",    # Async SQLite
-    "aiofiles>=23.0.0",     # Async file operations
-    "tqdm>=4.66.0",         # Progress bars
+    "mcp>=1.21,<2",
+    "aiosqlite>=0.19.0",
+    "tqdm>=4.66.0",
 ]
-
-# Development Dependencies
-dev = [
-    "pytest>=7.0",
-    "pytest-asyncio>=0.21.0",
-    "ruff>=0.1.0",
-]
-
-# All extras
-all = [
-    "httpcatcher-parser[mcp,dev]",
-]
+dev = ["pytest>=7.0", "pytest-asyncio>=0.21.0", "ruff>=0.1.0"]
+all = ["httpcatcher-parser[mcp,dev]"]
 
 [project.scripts]
 hc-parser = "httpcatcher_parser.hc_parser:main"
@@ -69,3 +58,10 @@ build-backend = "hatchling.build"
 
 [tool.uv]
 required-version = ">=0.7.1"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]

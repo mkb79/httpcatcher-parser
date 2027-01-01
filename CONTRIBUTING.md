@@ -7,7 +7,7 @@ This project is under the **AGPL-3.0-only** license. Please make sure you are co
 
 ## Development setup
 
-- Python **3.10–3.13** supported
+- Python **3.11–3.15** supported
 - Package manager: [`uv`](https://docs.astral.sh/uv/)
 
 ### Clone and install
@@ -15,7 +15,7 @@ This project is under the **AGPL-3.0-only** license. Please make sure you are co
 ```bash
 git clone https://github.com/mkb79/httpcatcher-parser.git
 cd httpcatcher-parser
-uv tool install --path .
+uv sync
 ```
 
 ### Run in dev mode
@@ -33,14 +33,16 @@ uv run hc-har ./samples/input.session --outfile out.har --include-payload
 - **Docstrings:** [Google style](https://google.github.io/styleguide/pyguide.html#38-comments-and-docstrings)
 - **Formatting/Linting:** [ruff](https://docs.astral.sh/ruff/) recommended
 
-Example `pyproject.toml` snippet:
+Run the unit tests and formatting checks from the project root.
 
-```toml
-[tool.ruff]
-target-version = "py310"
-line-length = 100
-extend-select = ["I", "UP", "B", "SIM", "PL", "RUF"]
+```bash
+uv run python -m unittest discover -s tests
+uv run --extra mcp python -m unittest discover -s tests
+uvx ruff check src tests
+uvx ruff format --check src tests
 ```
+
+The second command also tests the optional SQLite index, management CLI and MCP server over stdio. The tests use synthetic sessions and temporary data directories.
 
 ---
 
@@ -67,7 +69,7 @@ extend-select = ["I", "UP", "B", "SIM", "PL", "RUF"]
   - Python version and platform
   - Exact CLI command used
   - Traceback or error log
-  - Sample (if possible, anonymized)
+  - A synthetic sample that reproduces the issue
 
 ---
 

@@ -1,758 +1,433 @@
-"""HAR export tool for HTTP Catcher sessions.
-
-This module converts reverse-engineered HTTP Catcher session files into
-a HAR 1.2 structure. It is intentionally lightweight and uses only the
-standard library (argparse/json) for the CLI. Behavior remains the same
-as the original script; changes are limited to English wording,
-PEP 8/Ruff formatting, and Google-style docstrings.
-"""
-
-from __future__ import annotations
+"""Export reconstructed HTTP Catcher exchanges as HAR."""
 
 import argparse
 import base64
 import json
-import os
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.message import Message as MimeMessage
 from email.utils import parsedate_to_datetime
-from typing import Dict, List, Optional, Tuple
-from urllib.parse import parse_qsl, urlsplit
+from importlib.metadata import PackageNotFoundError, version
+from ipaddress import ip_address
+from pathlib import Path
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
-# ---- Import your scanner/parser -------------------------------------------
-# Expected types must match your existing parser implementation:
-#   HttpCatcherScanner, ConnectionFrame, RequestMainInfo, RequestHeader,
-#   RequestBody, ResponseHeader, ResponseBody, Segment (for trailers).
-from .hc_parser import (  # type: ignore
-    ConnectionFrame,
-    HttpCatcherScanner,
-    RequestBody,
-    RequestHeader,
-    RequestMainInfo,
-    ResponseBody,
-    ResponseHeader,
-    Segment,
-)
+from .content import DEFAULT_MAX_DECODED_BYTES, ContentError, decode_content
+from .frames import DecodeError, Frame, FrameType, iter_frames
+from .session import BodyIndex, Exchange, Message, Session
+
+try:
+    _VERSION = version("httpcatcher-parser")
+except PackageNotFoundError:
+    _VERSION = "source"
 
 
-# ============================================================================
-# Utilities
-# ============================================================================
-
-
-def _iso(ts_ms: Optional[int]) -> Optional[str]:
-    """Convert a millisecond epoch timestamp to an ISO-8601 string (UTC).
-
-    Args:
-        ts_ms: Milliseconds since Unix epoch or ``None``.
-
-    Returns:
-        ISO-8601 string in UTC (e.g., ``"2025-09-23T10:00:00+00:00"``) or ``None``
-        if ``ts_ms`` is ``None`` or conversion fails.
-    """
+def _iso(ts_ms: int | None) -> str | None:
     if ts_ms is None:
         return None
     try:
-        dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
-        return dt.isoformat()
-    except Exception:
+        return datetime.fromtimestamp(ts_ms / 1000, UTC).isoformat(timespec="milliseconds")
+    except (OverflowError, OSError, ValueError):
         return None
 
 
-def _split_headers_blob_list(
-    payload: bytes,
-) -> tuple[Optional[str], list[tuple[str, str]]]:
-    """Split an HTTP header blob into start line and header pairs (preserves duplicates).
+@dataclass(slots=True)
+class _Bodies:
+    """Index the frame ranges and fetch requested chunks in recorded order."""
 
-    Unlike dict-based parsing, this returns a list of ``(name, value)`` pairs in order,
-    keeping duplicates such as multiple ``Set-Cookie`` headers.
+    data: BodyIndex
+    include_payload: bool
+    decompress: bool
+    limit: int
 
-    Args:
-        payload: Raw header bytes (up to and including the CRLFCRLF separator).
+    def index(self, frame: Frame, exchange: Exchange) -> None:
+        if not self.include_payload:
+            if not self.decompress or frame.type is FrameType.REQUEST_BODY:
+                return
+            # Keep ranges if the response headers have yet to arrive.
+            response = exchange.response
+            if response.header_size and not response.header("Content-Encoding"):
+                return
+        self.data.add(frame)
 
-    Returns:
-        A tuple ``(start_line, headers)`` where:
-          * ``start_line`` is the request/status line or ``None``
-          * ``headers`` is a list of ``(name, value)`` pairs
-    """
+
+def _payload(data: bytes, mime: str, *, request: bool = False) -> dict:
+    """Represent binary response data using HAR encoding and binary uploads via an extension."""
+    content_type = MimeMessage()
+    content_type["Content-Type"] = mime
+    charset = content_type.get_content_charset() or "utf-8"
     try:
-        head, _rest = payload.split(b"\r\n\r\n", 1)
-    except ValueError:
-        head = payload
-
-    text = head.decode("latin-1", "replace")
-    lines = text.split("\r\n")
-    first = lines[0] if lines else None
-
-    pairs: list[tuple[str, str]] = []
-    for ln in lines[1:]:
-        if not ln or ":" not in ln:
-            continue
-        k, v = ln.split(":", 1)
-        pairs.append((k.strip(), v.strip()))
-    return first, pairs
-
-
-def _headers_to_dict_multi(headers_list: list[tuple[str, str]]) -> dict[str, list[str]]:
-    """Build a multi-dict (``dict[str, list[str]]``) from a header pair list.
-
-    Args:
-        headers_list: Sequence of ``(name, value)`` header pairs.
-
-    Returns:
-        A dictionary mapping header names to a list of values, preserving duplicates.
-    """
-    out: dict[str, list[str]] = {}
-    for k, v in headers_list:
-        out.setdefault(k, []).append(v)
-    return out
-
-
-def _parse_req_startline(
-    s: Optional[str],
-) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Parse an HTTP request start line (method, target, http version).
-
-    Args:
-        s: The request line, e.g. ``"GET /path HTTP/1.1"``.
-
-    Returns:
-        Tuple ``(method, target, httpver)`` or ``(None, None, None)`` on failure.
-    """
-    if not s:
-        return None, None, None
-    parts = s.split(" ")
-    if len(parts) < 3:
-        return None, None, None
-    return parts[0], parts[1], parts[2]  # method, url/path, httpver
-
-
-def _parse_status_line(
-    s: Optional[str],
-) -> Tuple[Optional[int], Optional[str], Optional[str]]:
-    """Parse an HTTP status line into its components.
-
-    Args:
-        s: The status line, e.g. ``"HTTP/1.1 200 OK"``.
-
-    Returns:
-        Tuple ``(status_code, reason, httpver)``. Returns ``(None, None, None)`` if
-        parsing fails.
-    """
-    if not s or not s.startswith("HTTP/"):
-        return None, None, None
-    parts = s.split(" ", 2)
-    if len(parts) < 2:
-        return None, None, None
-    code = int(parts[1]) if parts[1].isdigit() else None
-    reason = parts[2] if len(parts) >= 3 else None
-    return code, reason, parts[0]  # status, reason, httpver
-
-
-def _maybe_brotli():
-    """Try to import `brotli` and return the module if available.
-
-    Returns:
-        The ``brotli`` module or ``None`` if import fails.
-    """
-    try:
-        import brotli  # type: ignore
-
-        return brotli
-    except Exception:
-        return None
-
-
-def _gunzip(data: bytes) -> bytes:
-    """Decompress a gzip-compressed byte string.
-
-    Args:
-        data: Gzip-compressed data.
-
-    Returns:
-        Decompressed bytes.
-
-    Raises:
-        OSError: If gzip decoding fails.
-    """
-    import gzip
-    import io
-
-    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gf:
-        return gf.read()
-
-
-def _inflate(data: bytes) -> bytes:
-    """Decompress data using zlib/deflate.
-
-    Tries zlib with headers first, then raw deflate if that fails.
-
-    Args:
-        data: Deflate-compressed data.
-
-    Returns:
-        Decompressed bytes.
-    """
-    import zlib
-
-    try:
-        return zlib.decompress(data)
-    except zlib.error:
-        return zlib.decompress(data, -zlib.MAX_WBITS)
-
-
-def _decode_content(
-    content: bytes, content_encoding: Optional[str]
-) -> Tuple[bytes, Optional[int]]:
-    """Decode HTTP response content according to ``Content-Encoding``.
-
-    Args:
-        content: Raw response body.
-        content_encoding: The value of the ``Content-Encoding`` header (case-insensitive).
-
-    Returns:
-        Tuple ``(decoded_bytes, compression_delta)`` where ``compression_delta`` is the
-        HAR ``content.compression`` value, defined as
-        ``uncompressed_len - compressed_len``. Returns ``(content, None)`` when
-        decoding fails.
-    """
-    if not content_encoding:
-        return content, 0
-
-    enc = content_encoding.lower()
-    try:
-        if "gzip" in enc:
-            dec = _gunzip(content)
-            return dec, len(dec) - len(content)
-        if "deflate" in enc:
-            dec = _inflate(content)
-            return dec, len(dec) - len(content)
-        if "br" in enc:
-            brotli = _maybe_brotli()
-            if brotli:
-                dec = brotli.decompress(content)
-                return dec, len(dec) - len(content)
-            return content, None
-    except Exception:
-        return content, None
-    return content, 0
-
-
-def _bytes_as_text_or_b64(b: bytes) -> Tuple[str, Optional[str]]:
-    """Render bytes as text when reasonable, otherwise base64-encode.
-
-    Heuristic: if more than ~15% of bytes are non-printable ASCII, the output is
-    returned as Base64 with ``encoding="base64"``; otherwise it's decoded as UTF-8
-    (fallback to latin-1).
-
-    Args:
-        b: Input bytes.
-
-    Returns:
-        Tuple ``(text, encoding)`` where ``encoding`` is either ``None`` or ``"base64"``.
-    """
-    if not b:
-        return "", None
-
-    non_printable = sum((x < 9) or (x == 11) or (x == 12) or (x > 126) for x in b)
-    ratio = non_printable / max(1, len(b))
-    if ratio > 0.15:
-        return base64.b64encode(b).decode("ascii"), "base64"
-
-    try:
-        return b.decode("utf-8"), None
-    except UnicodeDecodeError:
-        return b.decode("latin-1", "replace"), None
-
-
-def _headers_size_from_payload(header_payload: Optional[bytes]) -> int:
-    """Return the on-wire size of headers in bytes (including start line + CRLFs).
-
-    In the session format this equals the header segment payload length.
-    """
-    if not header_payload:
-        return 0
-    return len(header_payload)
-
-
-def _parse_request_cookies(headers_list: list[tuple[str, str]]) -> list[dict]:
-    """Convert ``Cookie:`` headers to HAR cookie objects.
-
-    Accepts multiple ``Cookie`` headers and splits semi-colon separated cookie pairs.
-
-    Args:
-        headers_list: List of ``(name, value)`` header pairs.
-
-    Returns:
-        A list of HAR cookie dicts with ``name`` and ``value`` keys.
-    """
-    out: list[dict] = []
-    for k, v in headers_list:
-        if k.lower() != "cookie":
-            continue
-        parts = [p.strip() for p in v.split(";") if p.strip()]
-        for part in parts:
-            if "=" not in part:
-                continue
-            name, val = part.split("=", 1)
-            out.append({"name": name.strip(), "value": val.strip()})
-    return out
-
-
-def _parse_set_cookie(headers_list: list[tuple[str, str]]) -> list[dict]:
-    """Parse ``Set-Cookie`` headers into HAR cookie objects.
-
-    This is a minimal parser that handles common attributes:
-
-    * ``Path``
-    * ``Domain``
-    * ``Expires`` (RFC 7231 date converted to UTC ISO string if possible)
-    * ``Secure`` / ``HttpOnly``
-    * ``SameSite``
-
-    Args:
-        headers_list: List of ``(name, value)`` header pairs.
-
-    Returns:
-        A list of HAR cookie dicts.
-    """
-    out: list[dict] = []
-    for k, v in headers_list:
-        if k.lower() != "set-cookie":
-            continue
-
-        first, *rest = [p.strip() for p in v.split(";")]
-        if "=" not in first:
-            continue
-
-        cname, cval = first.split("=", 1)
-        cobj: dict = {"name": cname.strip(), "value": cval.strip()}
-
-        domain = path = same_site = None
-        expires = None
-        http_only = secure = False
-
-        for attr in rest:
-            if not attr:
-                continue
-            kv = attr.split("=", 1)
-            aname = kv[0].strip().lower()
-            aval = kv[1].strip() if len(kv) == 2 else None
-
-            if aname == "path" and aval is not None:
-                path = aval
-            elif aname == "domain" and aval is not None:
-                domain = aval
-            elif aname == "expires" and aval is not None:
-                try:
-                    dt = parsedate_to_datetime(aval)
-                    expires = dt.astimezone(timezone.utc).isoformat()
-                except Exception:
-                    expires = aval
-            elif aname == "samesite" and aval is not None:
-                same_site = aval
-            elif aname == "httponly":
-                http_only = True
-            elif aname == "secure":
-                secure = True
-            # Max-Age/Priority/... are intentionally ignored for now
-
-        if domain is not None:
-            cobj["domain"] = domain
-        if path is not None:
-            cobj["path"] = path
-        if expires is not None:
-            cobj["expires"] = expires
-        if http_only:
-            cobj["httpOnly"] = True
-        if secure:
-            cobj["secure"] = True
-        if same_site is not None:
-            cobj["sameSite"] = same_site
-
-        out.append(cobj)
-    return out
-
-
-def _build_url_and_qs(url_or_path: str, host: Optional[str]) -> tuple[str, list[dict]]:
-    """Construct an absolute URL and its HAR ``queryString`` list from a path or URL.
-
-    If ``url_or_path`` starts with ``/`` and a ``host`` is provided, an ``https://{host}{path}``
-    URL is constructed. Otherwise, the input is assumed to be a full URL or left as-is.
-
-    Args:
-        url_or_path: Absolute URL or path.
-        host: Hostname to use when ``url_or_path`` is a path.
-
-    Returns:
-        Tuple ``(url, queryStringList)`` where ``queryStringList`` is a list of HAR dicts.
-    """
-    if not url_or_path:
-        return "/", []
-    if url_or_path.startswith("/"):
-        url_full = f"https://{host}{url_or_path}" if host else url_or_path
-    else:
-        url_full = url_or_path
-
-    sp = urlsplit(url_full)
-    qs_list = [
-        {"name": k, "value": v}
-        for (k, v) in parse_qsl(sp.query, keep_blank_values=True)
+        text = data.decode(charset)
+        if request and content_type.get_content_type() == "application/x-www-form-urlencoded":
+            return {"params": _pairs(text, charset)}
+        if not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", text):
+            return {"text": text}
+    except (LookupError, UnicodeError, ValueError):
+        pass
+    encoding_key = "_encoding" if request else "encoding"
+    return {"text": base64.b64encode(data).decode("ascii"), encoding_key: "base64"}
+
+
+def _pairs(query: str, charset: str = "utf-8") -> list[dict[str, str]]:
+    return [
+        {"name": key, "value": value}
+        for key, value in parse_qsl(query, keep_blank_values=True, encoding=charset)
     ]
-    return url_full, qs_list
 
 
-# ============================================================================
-# Aggregators (per request_id)
-# ============================================================================
+def _parse_request_cookies(headers: list[tuple[str, str]]) -> list[dict[str, str]]:
+    cookies = []
+    for key, value in headers:
+        if key.lower() == "cookie":
+            for pair in value.split(";"):
+                name, separator, content = pair.partition("=")
+                if separator:
+                    cookies.append({"name": name.strip(), "value": content.strip()})
+    return cookies
 
 
-@dataclass
-class RequestAgg:
-    """Aggregation container for request/response information of a single request_id."""
-
-    # linkage
-    request_id: int
-    connection_id: Optional[int] = None
-
-    # request
-    req_header_ts: Optional[int] = None
-    req_header: Optional[bytes] = None
-    req_bodies: List[bytes] = field(default_factory=list)
-
-    # response
-    resp_header_ts: Optional[int] = None
-    resp_header: Optional[bytes] = None
-    resp_bodies: List[bytes] = field(default_factory=list)
-    resp_last_ts: Optional[int] = None
-
-    # rmi
-    rmi_ts_leading: Optional[int] = None
-
-    # derived
-    method: Optional[str] = None
-    path_or_url: Optional[str] = None
-    httpver_req: Optional[str] = None
-    status: Optional[int] = None
-    reason: Optional[str] = None
-    httpver_resp: Optional[str] = None
-
-
-def _ensure_request(d: Dict[int, RequestAgg], request_id: int) -> RequestAgg:
-    """Return the aggregator for ``request_id``, creating it if necessary."""
-    a = d.get(request_id)
-    if a is None:
-        a = RequestAgg(request_id=request_id)
-        d[request_id] = a
-    return a
+def _parse_set_cookie(headers: list[tuple[str, str]]) -> list[dict]:
+    cookies = []
+    for key, value in headers:
+        if key.lower() != "set-cookie":
+            continue
+        first, *attributes = value.split(";")
+        name, separator, content = first.partition("=")
+        if not separator:
+            continue
+        cookie: dict = {"name": name.strip(), "value": content.strip()}
+        for attribute in attributes:
+            field, separator, data = attribute.partition("=")
+            field = field.strip().lower()
+            data = data.strip()
+            match field:
+                case "secure":
+                    cookie["secure"] = True
+                case "httponly":
+                    cookie["httpOnly"] = True
+                case "path" | "domain" if separator:
+                    cookie[field] = data
+                case "samesite" if separator:
+                    cookie["_sameSite"] = data
+                case "expires" if separator:
+                    try:
+                        date = parsedate_to_datetime(data)
+                        if date.tzinfo is None:
+                            date = date.replace(tzinfo=UTC)
+                        cookie["expires"] = date.astimezone(UTC).isoformat()
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+        cookies.append(cookie)
+    return cookies
 
 
-# ============================================================================
-# HAR builder
-# ============================================================================
+def _uri_component(value: str) -> str:
+    """Preserve existing escapes while encoding characters outside RFC 3986."""
+    value = re.sub(r"%(?![a-fA-F0-9]{2})", "%25", value)
+    return quote(value, safe="/?:@!$&'()*+,;=%")
+
+
+def _absolute_url(exchange: Exchange) -> str | None:
+    """Convert authority and asterisk targets to absolute URIs for HAR only."""
+    url = exchange.url
+    conn = exchange.connection
+    if exchange.method == "CONNECT" and "://" not in url and not url.startswith("/"):
+        if not conn or not conn.setup:
+            return None
+        scheme = "https" if conn.setup.tls_start_ms else "http"
+        url = f"{scheme}://{url}"
+    elif url == "*" and conn and exchange.metadata:
+        url = conn.origin(exchange.metadata.category) or ""
+
+    try:
+        parts = urlsplit(url)
+        if not parts.scheme or not parts.hostname:
+            return None
+        _ = parts.port  # urlsplit validates a port only when accessed.
+        authority = parts.netloc
+        if not authority.isascii():
+            host = parts.hostname.encode("idna").decode("ascii")
+            credentials, separator, _ = authority.rpartition("@")
+            port = f":{parts.port}" if parts.port is not None else ""
+            authority = credentials + separator + host + port
+        if re.search(r"[^a-zA-Z0-9._~!$&'()*+,;=:@\[\]%-]|%(?![0-9a-fA-F]{2})", authority):
+            return None
+    except (ValueError, UnicodeError):
+        return None
+    return urlunsplit(
+        (parts.scheme, authority, _uri_component(parts.path), _uri_component(parts.query), "")
+    )
+
+
+def _message_fields(message: Message, *, no_body: bool = False) -> dict:
+    size = message.body_size
+    if no_body:
+        size = 0
+    elif not message.header_size and not size:
+        size = -1
+    elif message.header_size and message.transferred_bytes > message.total_header_size:
+        # A capture can retain byte counts while omitting the actual body.
+        size = max(size, message.transferred_bytes - message.total_header_size)
+    return {
+        "headers": [{"name": k, "value": v} for k, v in message.headers],
+        "headersSize": message.header_size or -1,
+        "bodySize": size,
+        "_transferredBytes": message.transferred_bytes,
+        "_storedBodyBytes": message.body_size,
+    }
+
+
+def _request(exchange: Exchange, url: str, bodies: _Bodies) -> dict:
+    request = exchange.request
+    metadata = exchange.metadata
+    if metadata:
+        http_version = f"HTTP/{metadata.http_major}.{metadata.http_minor}"
+    else:
+        http_version = request.start_line.rpartition(" ")[2]
+
+    # Events after an upgrade can count tunnel data in both directions.
+    no_body = exchange.method == "CONNECT" or exchange.status == 101
+    result = {
+        **_message_fields(request, no_body=no_body),
+        "method": exchange.method,
+        "url": url,
+        "httpVersion": http_version,
+        "cookies": _parse_request_cookies(request.headers),
+        "queryString": _pairs(urlsplit(url).query),
+    }
+    if exchange.method == "CONNECT" or exchange.target == "*":
+        result["_requestTarget"] = exchange.target
+    if bodies.include_payload and request.body_size and not no_body:
+        mime = request.header("Content-Type") or "application/octet-stream"
+        result["postData"] = {
+            "mimeType": mime,
+            **_payload(
+                b"".join(bodies.data.chunks(exchange.id, FrameType.REQUEST_BODY)),
+                mime,
+                request=True,
+            ),
+        }
+    return result
+
+
+def _content(exchange: Exchange, size: int, bodies: _Bodies) -> dict:
+    response = exchange.response
+    mime = response.header("Content-Type") or ""
+    content = {"size": max(0, size), "mimeType": mime}
+    if size <= 0:
+        return content
+
+    encoding = response.content_encoding
+    chunks = bodies.data.chunks(exchange.id, FrameType.RESPONSE_BODY)
+    if encoding:
+        try:
+            if not bodies.decompress:
+                raise ContentError("Content decoding disabled")
+            if response.body_size != size:
+                raise ContentError("Incomplete stored body")
+            decoded_size, data = decode_content(
+                chunks, encoding, limit=bodies.limit, include_payload=bodies.include_payload
+            )
+        except ContentError as error:
+            content["comment"] = f"{error}. Size is the encoded byte count."
+            if bodies.include_payload and response.body_size:
+                original = b"".join(bodies.data.chunks(exchange.id, FrameType.RESPONSE_BODY))
+                content["_encodedBodyBase64"] = base64.b64encode(original).decode("ascii")
+            return content
+        content["size"] = decoded_size
+        content["compression"] = decoded_size - size
+    elif bodies.include_payload and response.body_size:
+        data = b"".join(chunks)
+    else:
+        return content
+    if data is not None:
+        content.update(_payload(data, mime))
+    return content
+
+
+def _response(exchange: Exchange, bodies: _Bodies) -> dict:
+    response = exchange.response
+    status = exchange.status or 0
+    http_version, _, rest = response.start_line.partition(" ")
+    no_body = (
+        (exchange.method == "HEAD" and status != 0)
+        or 100 <= status < 200
+        or status in (204, 304)
+        or (exchange.method == "CONNECT" and 200 <= status < 300)
+    )
+    fields = _message_fields(response, no_body=no_body)
+    if response.total_header_size > response.header_size:
+        fields["_additionalHeaderBytes"] = response.total_header_size - response.header_size
+    return {
+        **fields,
+        "status": status,
+        "statusText": rest.partition(" ")[2],
+        "httpVersion": http_version,
+        "cookies": _parse_set_cookie(response.headers),
+        "content": _content(exchange, fields["bodySize"], bodies),
+        "redirectURL": (response.header("Location") or "") if 300 <= status < 400 else "",
+    }
+
+
+def _entry(
+    exchange: Exchange, first_send: int, url: str, bodies: _Bodies, *, include_setup: bool
+) -> dict:
+    durations = exchange.transfer_timings(http_only=True)
+    if include_setup and exchange.connection:
+        durations.update(exchange.connection.timings())
+    else:
+        durations.update(dns=None, connect=None, ssl=None)
+    # Anchor the HTTP phases at the measured send. No queueing delay was recorded.
+    started = first_send - (durations["dns"] or 0) - (durations["connect"] or 0)
+    if started < 0:
+        # A corrupt setup interval cannot precede the unsigned timestamp epoch.
+        durations.update(dns=None, connect=None, ssl=None)
+        started = first_send
+    required = ("send", "wait", "receive")
+    unavailable = [name for name in required if durations[name] is None]
+    timings = {
+        name: ms if ms is not None else (0 if name in required else -1)
+        for name, ms in durations.items()
+    }
+    # The TLS interval is already included in connect.
+    total = sum(value for key, value in timings.items() if key != "ssl" and value >= 0)
+    entry: dict = {
+        "startedDateTime": _iso(started),
+        "_firstSendMs": first_send,
+        "time": total,
+        "request": _request(exchange, url, bodies),
+        "response": _response(exchange, bodies),
+        "cache": {},
+        "timings": timings,
+        "_requestId": exchange.id,
+        "_completed": exchange.completed,
+    }
+    if unavailable:
+        entry["_unavailableTimings"] = unavailable
+    if connection := exchange.connection:
+        entry["connection"] = str(connection.id)
+        if connection.destination and connection.destination.address:
+            try:
+                entry["serverIPAddress"] = str(
+                    ip_address(connection.destination.address.decode("ascii"))
+                )
+            except ValueError:
+                pass
+    return entry
 
 
 def har_from_session(
-    session_path: str,
+    session_path: str | Path,
+    *,
     include_payload: bool = False,
     decompress_response: bool = True,
+    max_decoded_bytes: int = DEFAULT_MAX_DECODED_BYTES,
+    allow_partial: bool = False,
 ) -> dict:
-    """Build a HAR 1.2 dictionary from a HTTP Catcher session file.
+    """Export HAR 1.2, optionally keeping decoded frames before the first error."""
+    if max_decoded_bytes <= 0:
+        raise ValueError("max_decoded_bytes must be positive")
+    session = Session(keep_bodies=False)
+    failure = None
+    with Path(session_path).open("rb") as source:
+        bodies = _Bodies(BodyIndex(source), include_payload, decompress_response, max_decoded_bytes)
+        try:
+            for frame in iter_frames(source):
+                session.add(frame)
+                if frame.type in (FrameType.REQUEST_BODY, FrameType.RESPONSE_BODY):
+                    bodies.index(frame, session.exchanges[frame.id])
+        except DecodeError as error:
+            if not allow_partial or not session.exchanges:
+                raise
+            failure = {"offset": error.offset, "message": str(error)}
+        log = _build_log(session, bodies)
+    if failure:
+        log["_decodeError"] = failure
+    return {"log": log}
 
-    Timings (approximate):
-      * dns      = conn.ts2 - conn.ts1
-      * connect  = (conn.ts_post2 or rmi.ts_leading if ts_post2==0) - conn.ts_post1
-      * ssl      = rmi.ts_leading - conn.ts_post2 (if both present)
-      * send     = 0 (no granular request-body timestamps available)
-      * wait     = resp_header.ts_post - req_header.ts_post
-      * receive  = (resp_final_or_last.ts_post) - resp_header.ts_post
 
-    Missing endpoints result in ``None`` for the respective fields.
-
-    Args:
-        session_path: Path to the session file to parse.
-        include_payload: If ``True``, include request/response bodies in the HAR.
-        decompress_response: If ``True``, decompress response bodies based on
-            ``Content-Encoding`` before storing them into HAR content.
-
-    Returns:
-        A dictionary representing a HAR 1.2 log with populated entries.
-    """
-    scanner = HttpCatcherScanner.default()
-
-    # Connection frames and mapping connection_id -> frame
-    connections: Dict[int, ConnectionFrame] = {}
-    # request_id -> aggregation
-    by_request: Dict[int, RequestAgg] = {}
-    # Map request_id -> connection_id (from RMI)
-    rmi_connection_map: Dict[int, int] = {}
-
-    for item in scanner.scan(session_path):
-        if isinstance(item, ConnectionFrame):
-            connections[item.connection_id] = item
-
-        elif isinstance(item, RequestMainInfo):
-            a = _ensure_request(by_request, item.request_id)
-            a.connection_id = a.connection_id or item.connection_id
-            rmi_connection_map[item.request_id] = item.connection_id
-            a.rmi_ts_leading = item.ts_leading
-
-        elif isinstance(item, RequestHeader):
-            a = _ensure_request(by_request, item.request_id)
-            a.req_header_ts = a.req_header_ts or item.ts_post
-            a.req_header = item.payload
-            first, _ = _split_headers_blob_list(item.payload or b"")
-            m, url, httpver = _parse_req_startline(first)
-            a.method = m or a.method
-            a.path_or_url = url or a.path_or_url
-            a.httpver_req = httpver or a.httpver_req
-
-        elif isinstance(item, RequestBody):
-            a = _ensure_request(by_request, item.request_id)
-            a.req_bodies.append(item.payload or b"")
-
-        elif isinstance(item, ResponseHeader):
-            a = _ensure_request(by_request, item.request_id)
-            a.resp_header_ts = a.resp_header_ts or item.ts_post
-            a.resp_header = item.payload
-            first, _ = _split_headers_blob_list(item.payload or b"")
-            status, reason, httpver = _parse_status_line(first)
-            a.status = a.status or status
-            a.reason = a.reason or reason
-            a.httpver_resp = a.httpver_resp or httpver
-
-        elif isinstance(item, ResponseBody):
-            a = _ensure_request(by_request, item.request_id)
-            a.resp_bodies.append(item.payload or b"")
-            a.resp_last_ts = item.ts_post or a.resp_last_ts
-
-        elif isinstance(item, Segment):
-            # Trailers are currently ignored
-            pass
-
-    # HAR skeleton
-    har: dict = {
-        "log": {
-            "version": "1.2",
-            "creator": {"name": "httpcatcher-har-export", "version": "1.0"},
-            "entries": [],
-        }
-    }
-
-    for request_id, agg in by_request.items():
-        conn = connections.get(agg.connection_id or rmi_connection_map.get(request_id))
-
-        # ---- Request ------------------------------------------------------
-        req_first, req_headers_list = _split_headers_blob_list(agg.req_header or b"")
-        req_headers_multi = _headers_to_dict_multi(req_headers_list)
-        method, url_or_path, httpver_req = _parse_req_startline(req_first)
-        method = method or agg.method or "GET"
-        url_or_path = url_or_path or agg.path_or_url or "/"
-
-        host = conn.host if (conn and getattr(conn, "host", None)) else None
-        url, query_string = _build_url_and_qs(url_or_path, host)
-
-        req_raw = b"".join(agg.req_bodies) if agg.req_bodies else b""
-        post_data = None
-        if include_payload and req_raw:
-            text, enc = _bytes_as_text_or_b64(req_raw)
-            ct_list = (
-                req_headers_multi.get("Content-Type")
-                or req_headers_multi.get("content-type")
-                or []
+def _build_log(session: Session, bodies: _Bodies) -> dict:
+    candidates = []
+    omitted = []
+    for exchange in session.exchanges.values():
+        first_send = exchange.request.first_ms
+        url = _absolute_url(exchange)
+        if first_send is None or not _iso(first_send) or not url or not exchange.method:
+            omitted.append(
+                {
+                    "requestId": exchange.id,
+                    "reason": "Missing request method, absolute URL or valid send timestamp",
+                }
             )
-            mime = ct_list[0] if ct_list else ""
-            post_data = {"mimeType": mime, "text": text}
-            if enc:
-                post_data["encoding"] = enc
+            continue
+        candidates.append((first_send, exchange, url))
 
-        req_cookies = _parse_request_cookies(req_headers_list)
-        har_req_headers = [{"name": k, "value": v} for (k, v) in req_headers_list]
-        req_headers_size = _headers_size_from_payload(agg.req_header)
-
-        # ---- Response -----------------------------------------------------
-        resp_first, resp_headers_list = _split_headers_blob_list(agg.resp_header or b"")
-        resp_headers_multi = _headers_to_dict_multi(resp_headers_list)
-        status, reason, httpver_resp = _parse_status_line(resp_first)
-        status = status or agg.status or 0
-        reason = reason or agg.reason or ""
-
-        resp_raw = b"".join(agg.resp_bodies) if agg.resp_bodies else b""
-        ce_list = (
-            resp_headers_multi.get("Content-Encoding")
-            or resp_headers_multi.get("content-encoding")
-            or []
-        )
-        content_encoding = ce_list[0] if ce_list else None
-        comp_delta: Optional[int] = 0
-        body_out = resp_raw
-        if decompress_response and resp_raw and content_encoding:
-            body_out, comp_delta = _decode_content(resp_raw, content_encoding)
-
-        ct_list = (
-            resp_headers_multi.get("Content-Type")
-            or resp_headers_multi.get("content-type")
-            or []
-        )
-        mime = ct_list[0] if ct_list else ""
-
-        content_obj: dict = {
-            "size": len(body_out),
-            "mimeType": mime,
-        }
-        if include_payload and body_out is not None:
-            text, enc = _bytes_as_text_or_b64(body_out)
-            content_obj["text"] = text
-            if enc:
-                content_obj["encoding"] = enc
-        if comp_delta is not None:
-            content_obj["compression"] = comp_delta
-
-        resp_cookies = _parse_set_cookie(resp_headers_list)
-        har_resp_headers = [{"name": k, "value": v} for (k, v) in resp_headers_list]
-        resp_headers_size = _headers_size_from_payload(agg.resp_header)
-
-        # ---- Timings ------------------------------------------------------
-        dns_ms = None
-        if conn and conn.ts1 and conn.ts2:
-            dns_ms = conn.ts2 - conn.ts1
-
-        connect_ms = None
-        if conn and conn.ts_post1 is not None:
-            rhs = None
-            if conn.ts_post2 and conn.ts_post2 > 0:
-                rhs = conn.ts_post2
-            elif agg.rmi_ts_leading:
-                rhs = agg.rmi_ts_leading
-            if rhs is not None:
-                connect_ms = rhs - conn.ts_post1
-
-        ssl_ms = None
-        if agg.rmi_ts_leading and conn and conn.ts_post2 and conn.ts_post2 > 0:
-            ssl_ms = agg.rmi_ts_leading - conn.ts_post2
-
-        send_ms = 0
-        anchor_req = agg.req_header_ts
-        wait_ms = None
-        if agg.resp_header_ts is not None and anchor_req is not None:
-            wait_ms = agg.resp_header_ts - anchor_req
-
-        receive_ms = None
-        if agg.resp_last_ts is not None and agg.resp_header_ts is not None:
-            receive_ms = agg.resp_last_ts - agg.resp_header_ts
-
-        timings: dict = {
-            "blocked": None,
-            "dns": dns_ms,
-            "connect": connect_ms,
-            "ssl": ssl_ms,
-            "send": send_ms,
-            "wait": wait_ms,
-            "receive": receive_ms,
-        }
-
-        started = _iso(agg.rmi_ts_leading or agg.req_header_ts)
-
-        def _pos(x):  # noqa: ANN001 - local helper; type is validated at call sites
-            return x if (isinstance(x, (int, float)) and x >= 0) else 0
-
-        total_time = sum(
-            _pos(timings[k])
-            for k in ("dns", "connect", "ssl", "send", "wait", "receive")
-        )
-
-        # redirectURL: take the first Location header if present
-        loc = ""
-        loc_list = (
-            resp_headers_multi.get("Location")
-            or resp_headers_multi.get("location")
-            or []
-        )
-        if status and 300 <= status < 400 and loc_list:
-            loc = loc_list[0]
-
-        entry: dict = {
-            "startedDateTime": started
-            or _iso(agg.req_header_ts)
-            or _iso(agg.resp_header_ts)
-            or _iso(agg.resp_last_ts)
-            or _iso(0),
-            "time": total_time,
-            "request": {
-                "method": method,
-                "url": url,
-                "httpVersion": httpver_req or "HTTP/1.1",
-                "cookies": req_cookies,
-                "headers": har_req_headers,
-                "queryString": query_string,
-                "headersSize": req_headers_size,
-                "bodySize": len(req_raw),
-            },
-            "response": {
-                "status": status,
-                "statusText": reason,
-                "httpVersion": httpver_resp or "HTTP/1.1",
-                "cookies": resp_cookies,
-                "headers": har_resp_headers,
-                "content": content_obj,
-                "redirectURL": loc,
-                "headersSize": resp_headers_size,
-                "bodySize": len(body_out) if body_out is not None else 0,
-            },
-            "cache": {},
-            "timings": timings,
-        }
-
-        if post_data is not None:
-            entry["request"]["postData"] = post_data
-
-        har["log"]["entries"].append(entry)
-
-    return har
-
-
-# ============================================================================
-# CLI
-# ============================================================================
-
-
-def _default_outdir(session_path: str) -> str:
-    """Return default output directory name for a given session path."""
-    base = os.path.basename(session_path)
-    stem, _ = os.path.splitext(base)
-    return f"result_{stem}"
+    entries = []
+    seen: set[int] = set()
+    for first_send, exchange, url in sorted(candidates, key=lambda row: row[0]):
+        conn = exchange.connection
+        first = conn is not None and conn.id not in seen
+        entries.append(_entry(exchange, first_send, url, bodies, include_setup=first))
+        if conn:
+            seen.add(conn.id)
+    entries.sort(key=lambda entry: entry["startedDateTime"])
+    log = {
+        "version": "1.2",
+        "creator": {"name": "httpcatcher-parser", "version": _VERSION},
+        "entries": entries,
+    }
+    if omitted:
+        log["_omitted"] = omitted
+    return log
 
 
 def main() -> None:
-    """Command-line interface for exporting HAR from an HTTP Catcher session."""
-    ap = argparse.ArgumentParser(description="Export HAR from HTTP Catcher session.")
-    ap.add_argument("session", help="Path to session file")
-    ap.add_argument("--outdir", help="Output directory (default: result_{basename})")
-    ap.add_argument("--outfile", help="Output HAR file name (default: <basename>.har)")
-    ap.add_argument(
-        "--include-payload",
+    """Write a UTF-8 HAR file after a successful decode."""
+    parser = argparse.ArgumentParser(description="Export HAR 1.2 from an HTTP Catcher session.")
+    parser.add_argument("session", type=Path, help="Binary session file")
+    parser.add_argument("--outdir", type=Path, help="Output directory (default: result_<stem>)")
+    parser.add_argument("--outfile", help="Output HAR filename (default: <stem>.har)")
+    parser.add_argument("--include-payload", action="store_true", help="Include stored bodies")
+    parser.add_argument("--no-decompress", action="store_true", help="Keep encoded response bodies")
+    parser.add_argument(
+        "--max-decoded-bytes",
+        type=int,
+        default=DEFAULT_MAX_DECODED_BYTES,
+        help="Maximum output per response coding layer (default: 64 MiB)",
+    )
+    parser.add_argument(
+        "--allow-partial",
         action="store_true",
-        help="Include request/response bodies in HAR",
+        help="Export frames preceding a decoding error and exit with status 1",
     )
-    ap.add_argument(
-        "--no-decompress", action="store_true", help="Do not decompress response bodies"
-    )
-    args = ap.parse_args()
-
-    outdir = args.outdir or _default_outdir(args.session)
-    os.makedirs(outdir, exist_ok=True)
-    base = os.path.basename(args.session)
-    stem, _ = os.path.splitext(base)
-    out_har = os.path.join(outdir, args.outfile or f"{stem}.har")
-
-    har = har_from_session(
-        args.session,
-        include_payload=args.include_payload,
-        decompress_response=not args.no_decompress,
-    )
-    with open(out_har, "w", encoding="utf-8") as f:
-        json.dump(har, f, ensure_ascii=False, indent=2)
-    print(f"Wrote HAR: {out_har}")
+    args = parser.parse_args()
+    if args.max_decoded_bytes <= 0:
+        parser.error("--max-decoded-bytes must be positive")
+    stem = args.session.stem
+    outdir = args.outdir or Path(f"result_{stem}")
+    output = outdir / (args.outfile or f"{stem}.har")
+    try:
+        if output.exists() and output.samefile(args.session):
+            parser.error("output would overwrite the input session")
+        har = har_from_session(
+            args.session,
+            include_payload=args.include_payload,
+            decompress_response=not args.no_decompress,
+            max_decoded_bytes=args.max_decoded_bytes,
+            allow_partial=args.allow_partial,
+        )
+        outdir.mkdir(parents=True, exist_ok=True)
+        with output.open("w", encoding="utf-8") as file:
+            json.dump(har, file, ensure_ascii=False, indent=2, allow_nan=False)
+            file.write("\n")
+    except (DecodeError, OSError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+    if omitted := har["log"].get("_omitted"):
+        print(f"Omitted {len(omitted)} exchanges. See log._omitted for details.")
+    if failure := har["log"].get("_decodeError"):
+        parser.exit(1, f"{parser.prog}: {failure['message']}. Wrote partial HAR to {output}\n")
+    print(f"Wrote HAR: {output}")
 
 
 if __name__ == "__main__":

@@ -136,6 +136,11 @@ dmypy.json
 
 # HttpCatcher session files and analysis (PRIVATE DATA)
 *.hcs
+*.session
+*.har
+.http_catcher/
+index.db
+index.db-*
 hc_sessions/
 register_*.json
 *_analysis.md

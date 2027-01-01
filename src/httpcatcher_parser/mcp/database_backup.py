@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Optional
 
 # Schema version for migrations
 SCHEMA_VERSION = "1.0"
@@ -33,8 +32,7 @@ CREATE INDEX IF NOT EXISTS idx_file_hash ON session_files(file_hash);
 CREATE TABLE IF NOT EXISTS header_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
-    name_lower TEXT NOT NULL,
-    usage_count INTEGER DEFAULT 0
+    name_lower TEXT NOT NULL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_header_key_name ON header_keys(name);
@@ -43,8 +41,7 @@ CREATE INDEX IF NOT EXISTS idx_header_key_lower ON header_keys(name_lower);
 CREATE TABLE IF NOT EXISTS cookie_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
-    name_lower TEXT NOT NULL,
-    usage_count INTEGER DEFAULT 0
+    name_lower TEXT NOT NULL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_cookie_key_name ON cookie_keys(name);
@@ -82,10 +79,6 @@ CREATE TABLE IF NOT EXISTS requests (
 
     req_body_size INTEGER DEFAULT 0,
     resp_body_size INTEGER DEFAULT 0,
-    req_body_offset INTEGER,
-    resp_body_offset INTEGER,
-    req_body_length INTEGER,
-    resp_body_length INTEGER,
     req_body_blob BLOB,
     resp_body_blob BLOB,
 
@@ -192,7 +185,7 @@ CREATE TABLE IF NOT EXISTS metadata (
 # FTS5 full-text search (optional, created separately)
 FTS_SQL = """
 CREATE VIRTUAL TABLE IF NOT EXISTS body_search USING fts5(
-    request_id UNINDEXED,
+    original_request_id UNINDEXED,
     req_body_preview,
     resp_body_preview,
     content='requests',
@@ -200,12 +193,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS body_search USING fts5(
 );
 
 CREATE TRIGGER IF NOT EXISTS requests_ai AFTER INSERT ON requests BEGIN
-    INSERT INTO body_search(rowid, request_id, req_body_preview, resp_body_preview)
+    INSERT INTO body_search(rowid, original_request_id, req_body_preview, resp_body_preview)
     VALUES (new.id, new.original_request_id, new.req_body_preview, new.resp_body_preview);
 END;
 
-CREATE TRIGGER IF NOT EXISTS requests_ad AFTER DELETE ON requests BEGIN
-    DELETE FROM body_search WHERE rowid = old.id;
+DROP TRIGGER IF EXISTS requests_ad;
+CREATE TRIGGER requests_ad AFTER DELETE ON requests BEGIN
+    INSERT INTO body_search(body_search, rowid, req_body_preview, resp_body_preview)
+    VALUES ('delete', old.id, old.req_body_preview, old.resp_body_preview);
 END;
 """
 
@@ -233,7 +228,7 @@ class Database:
             db_path: Path to SQLite database file. Use ":memory:" for in-memory DB.
         """
         self.db_path = Path(db_path) if db_path != ":memory:" else db_path
-        self._conn: Optional[sqlite3.Connection] = None
+        self._conn: sqlite3.Connection | None = None
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -274,9 +269,7 @@ class Database:
                 pass
 
         # Initialize metadata
-        cursor = self.conn.execute(
-            "SELECT value FROM metadata WHERE key = 'schema_version'"
-        )
+        cursor = self.conn.execute("SELECT value FROM metadata WHERE key = 'schema_version'")
         if cursor.fetchone() is None:
             self.conn.execute(
                 "INSERT INTO metadata (key, value) VALUES (?, ?)",
@@ -345,9 +338,7 @@ class Database:
         stats["total_requests"] = cursor.fetchone()[0]
 
         # Total files
-        cursor = self.conn.execute(
-            "SELECT COUNT(*) FROM session_files WHERE status = 'active'"
-        )
+        cursor = self.conn.execute("SELECT COUNT(*) FROM session_files WHERE status = 'active'")
         stats["total_files"] = cursor.fetchone()[0]
 
         # Total header keys

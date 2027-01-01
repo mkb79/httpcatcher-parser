@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import aiosqlite
+import asyncio
 from pathlib import Path
-from typing import Optional
+
+import aiosqlite
 
 from .database_backup import FTS_SQL, PRAGMA_SQL, SCHEMA_SQL
 
@@ -22,7 +23,8 @@ class Database:
             db_path: Path to SQLite database file. Use ":memory:" for in-memory DB.
         """
         self.db_path = Path(db_path) if db_path != ":memory:" else db_path
-        self._conn: Optional[aiosqlite.Connection] = None
+        self.index_lock = asyncio.Lock()
+        self._conn: aiosqlite.Connection | None = None
 
     async def connect(self) -> aiosqlite.Connection:
         """Get or create database connection."""
@@ -63,9 +65,7 @@ class Database:
                 pass
 
         # Initialize metadata
-        cursor = await conn.execute(
-            "SELECT value FROM metadata WHERE key = 'schema_version'"
-        )
+        cursor = await conn.execute("SELECT value FROM metadata WHERE key = 'schema_version'")
         if await cursor.fetchone() is None:
             await conn.execute(
                 "INSERT INTO metadata (key, value) VALUES (?, ?)",

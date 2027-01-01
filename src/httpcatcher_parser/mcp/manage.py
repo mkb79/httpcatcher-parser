@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import sys
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 from .database import Database
 
@@ -16,23 +17,30 @@ DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "index.db"
 DEFAULT_CONFIG_PATH = DEFAULT_DATA_DIR / "config.json"
 
 
+def _display_time(milliseconds: int) -> str:
+    try:
+        return str(datetime.fromtimestamp(milliseconds / 1000))
+    except (OverflowError, OSError, ValueError):
+        return f"{milliseconds} ms"
+
+
 class Manager:
     """Manager for httpcatcher MCP server."""
 
-    def __init__(self, data_dir: Optional[Path] = None):
+    def __init__(self, data_dir: Path | None = None):
         """Initialize manager.
 
         Args:
             data_dir: Base directory for data storage. Defaults to ~/.http_catcher
         """
-        self.data_dir = data_dir or DEFAULT_DATA_DIR
+        self.data_dir = (data_dir or DEFAULT_DATA_DIR).absolute()
         self.sessions_dir = self.data_dir / "sessions"
         self.db_path = self.data_dir / "index.db"
         self.config_path = self.data_dir / "config.json"
 
         # Lazy initialization
-        self._db: Optional[Database] = None
-        self._config: Optional[dict] = None
+        self._db: Database | None = None
+        self._config: dict | None = None
 
     @property
     def db(self) -> Database:
@@ -51,7 +59,7 @@ class Manager:
     def _load_config(self) -> dict:
         """Load configuration from file."""
         if self.config_path.exists():
-            with open(self.config_path, "r") as f:
+            with open(self.config_path) as f:
                 return json.load(f)
         return self._default_config()
 
@@ -140,8 +148,8 @@ class Manager:
         async def get_stats():
             from .database_backup import Database as SyncDatabase
 
-            db = SyncDatabase(self.db_path)
-            return db.get_stats()
+            with SyncDatabase(self.db_path) as db:
+                return db.get_stats()
 
         stats = asyncio.run(get_stats())
         size_mb = self.db_path.stat().st_size / (1024 * 1024)
@@ -189,8 +197,8 @@ class Manager:
         async def get_stats():
             from .database_backup import Database as SyncDatabase
 
-            db = SyncDatabase(self.db_path)
-            return db.get_stats()
+            with SyncDatabase(self.db_path) as db:
+                return db.get_stats()
 
         stats = asyncio.run(get_stats())
 
@@ -235,8 +243,8 @@ class Manager:
     # ====== FILES Commands ======
     def cmd_files_list(self, args) -> None:
         """List all session files."""
+
         from .file_tracker import FileTracker
-        from datetime import datetime
 
         if not self.db_path.exists():
             print(f"Error: Database not found: {self.db_path}")
@@ -250,16 +258,6 @@ class Manager:
 
         files = asyncio.run(list_files())
 
-        if not files:
-            print("No files indexed yet.")
-            return
-
-        if args.format == "json":
-            import json
-
-            print(json.dumps(files, indent=2))
-            return
-
         # Sort files
         if args.sort == "name":
             files.sort(key=lambda f: f["filename"])
@@ -269,10 +267,15 @@ class Manager:
             files.sort(key=lambda f: f["request_count"], reverse=True)
         # 'date' is default (already sorted by indexed_at DESC)
 
+        if args.format == "json":
+            print(json.dumps(files, indent=2))
+            return
+        if not files:
+            print("No files indexed yet.")
+            return
+
         # Table format
-        print(
-            f"{'ID':<6} {'Filename':<30} {'Size':>10} {'Requests':>10} {'Indexed At':<20}"
-        )
+        print(f"{'ID':<6} {'Filename':<30} {'Size':>10} {'Requests':>10} {'Indexed At':<20}")
         print("─" * 80)
 
         total_size = 0
@@ -296,112 +299,56 @@ class Manager:
             f"Total: {len(files)} files, {total_requests:,} requests, {total_size / (1024 * 1024):.1f} MB"
         )
 
+    async def _import_file(self, db: Database, source: Path, args) -> dict:
+        """Keep the original file until the new index has been committed."""
+        from .indexer import Indexer
+
+        name = getattr(args, "name", None) or source.name
+        if name != Path(name).name or name in (".", ".."):
+            raise ValueError("Expected a filename without directory components")
+        dest = self.sessions_dir / name
+        created = False
+        try:
+            if source.absolute() != dest.absolute():
+                if args.link:
+                    dest.symlink_to(source.resolve(strict=True))
+                    created = True
+                else:
+                    # Exclusive creation also protects files with the same basename
+                    # in different subdirectories during a recursive import.
+                    with source.open("rb") as src, dest.open("xb") as out:
+                        created = True
+                        await asyncio.to_thread(shutil.copyfileobj, src, out)
+                    shutil.copystat(source, dest)
+            result = await Indexer(db).index_file(dest, force_reindex=True, reject_duplicate=True)
+        except Exception:
+            if created:
+                dest.unlink(missing_ok=True)
+            raise
+        if created and args.move:
+            source.unlink()
+        return result
+
     def cmd_files_add(self, args) -> None:
         """Add a session file."""
-        from ..hc_parser import HttpCatcherScanner
-        from .indexer import Indexer
-        from .file_tracker import FileTracker, compute_file_hash
-        import shutil
-        import os
-
-        source_path = Path(args.path)
-
-        if not source_path.exists():
-            print(f"Error: File not found: {source_path}")
-            sys.exit(1)
-
         if not self.db_path.exists():
-            print("Error: Database not initialized")
-            print("Run 'hc-mcp init' first")
-            sys.exit(1)
-
-        print(f"Adding: {source_path}")
+            sys.exit("Database not initialized. Run 'hc-mcp init' first.")
 
         async def add_file():
-            from tqdm import tqdm
-
             async with Database(self.db_path) as db:
                 await db.initialize()
-
-                # Check for duplicate by hash
-                try:
-                    with tqdm(
-                        total=1, desc="Computing hash", unit="file", leave=False
-                    ) as pbar:
-                        file_hash = await compute_file_hash(source_path)
-                        pbar.update(1)
-
-                    tracker = FileTracker(db)
-                    duplicate = await tracker.find_duplicate_by_hash(file_hash)
-                    if duplicate:
-                        print("Error: File is a duplicate of already indexed file:")
-                        print(f"  Existing: {duplicate['file_path']}")
-                        print(f"  Hash: {file_hash}")
-                        sys.exit(1)
-                except Exception as e:
-                    print(f"Warning: Could not check for duplicates: {e}")
-
-                # Determine destination
-                dest_name = args.name or source_path.name
-                dest_path = self.sessions_dir / dest_name
-
-                # Check if destination already exists
-                if dest_path.exists() and dest_path != source_path:
-                    print(f"Error: File already exists at destination: {dest_path}")
-                    sys.exit(1)
-
-                # Copy/Move/Link
-                if source_path != dest_path:
-                    with tqdm(
-                        total=1, desc="Copying file", unit="file", leave=False
-                    ) as pbar:
-                        if args.link:
-                            os.symlink(source_path.resolve(), dest_path)
-                            print(f"  ✓ Linked to: {dest_path}")
-                        elif args.move:
-                            shutil.move(str(source_path), str(dest_path))
-                            print(f"  ✓ Moved to: {dest_path}")
-                        else:  # copy (default)
-                            shutil.copy2(source_path, dest_path)
-                            print(f"  ✓ Copied to: {dest_path}")
-                        pbar.update(1)
-                else:
-                    print("  ✓ File already in sessions directory")
-
-                # Index
-                scanner = HttpCatcherScanner.default()
-                indexer = Indexer(db, scanner)
-
-                try:
-                    with tqdm(
-                        total=1, desc="Indexing file", unit="file", leave=False
-                    ) as pbar:
-                        result = await indexer.index_file(dest_path, force_reindex=True)
-                        pbar.update(1)
-
-                    print("  ✓ Indexed successfully")
-                    print()
-                    print(f"File ID: {result['file_id']}")
-                    print(f"Requests added: {result['requests_added']}")
-                except Exception as e:
-                    print(f"  ✗ Indexing failed: {e}")
-                    # Clean up on failure
-                    if source_path != dest_path and dest_path.exists():
-                        dest_path.unlink()
-                    raise
+                return await self._import_file(db, args.path, args)
 
         try:
-            asyncio.run(add_file())
-        except Exception:
-            sys.exit(1)
+            result = asyncio.run(add_file())
+        except Exception as error:
+            sys.exit(f"Import failed: {error}")
+        print(f"File ID: {result['file_id']}")
+        print(f"Requests added: {result['requests_added']}")
 
     def cmd_files_add_dir(self, args) -> None:
         """Add all session files from directory with async parallel processing."""
-        from ..hc_parser import HttpCatcherScanner
-        from .indexer import Indexer
-        from .file_tracker import FileTracker, compute_file_hash
-        import shutil
-        import os
+        from .file_tracker import FileTracker
 
         directory = Path(args.directory)
 
@@ -437,68 +384,23 @@ class Manager:
             async with Database(self.db_path) as db:
                 await db.initialize()
 
+                workers = asyncio.Semaphore(4)
+
                 async def process_file(source_path: Path) -> tuple[bool, str, int, str]:
-                    """Process a single file. Returns (success, message, request_count, filename)"""
-                    filename = source_path.name
                     try:
-                        # Check for duplicates by hash first
-                        try:
-                            file_hash = await compute_file_hash(source_path)
-                            tracker = FileTracker(db)
-                            duplicate = await tracker.find_duplicate_by_hash(file_hash)
-                            if duplicate:
-                                return (
-                                    False,
-                                    f"duplicate (already indexed as {Path(duplicate['file_path']).name})",
-                                    0,
-                                    filename,
-                                )
-                        except Exception:
-                            pass
-
-                        dest_name = source_path.name
-                        dest_path = self.sessions_dir / dest_name
-
-                        # Check if destination file already exists
-                        if dest_path.exists() and dest_path != source_path:
-                            return (
-                                False,
-                                "already exists in sessions directory",
-                                0,
-                                filename,
-                            )
-
-                        # Copy/Move/Link (sync file operations)
-                        if source_path != dest_path:
-                            if args.link:
-                                os.symlink(source_path.resolve(), dest_path)
-                            elif args.move:
-                                shutil.move(str(source_path), str(dest_path))
-                            else:
-                                shutil.copy2(source_path, dest_path)
-
-                        # Index (async - NO LOCK NEEDED!)
-                        scanner = HttpCatcherScanner.default()
-                        indexer = Indexer(db, scanner)
-                        result = await indexer.index_file(dest_path, force_reindex=True)
-
-                        return (
-                            True,
-                            f"{result['requests_added']} requests",
-                            result["requests_added"],
-                            filename,
-                        )
-                    except Exception as e:
-                        return False, f"Error - {e}", 0, filename
+                        async with workers:
+                            result = await self._import_file(db, source_path, args)
+                        count = result["requests_added"]
+                        return True, f"{count} requests", count, source_path.name
+                    except Exception as error:
+                        return False, str(error), 0, source_path.name
 
                 # Create tasks for all files
                 tasks = [process_file(f) for f in files]
 
                 # Process with progress bar using asyncio.as_completed for real-time updates
                 results = []
-                with async_tqdm(
-                    total=len(files), desc="Processing files", unit="file"
-                ) as pbar:
+                with async_tqdm(total=len(files), desc="Processing files", unit="file") as pbar:
                     for coro in asyncio.as_completed(tasks):
                         result = await coro
                         results.append(result)
@@ -514,39 +416,16 @@ class Manager:
         # Run async processing
         results = asyncio.run(process_all_files())
 
-        # Display results summary
-        print()  # New line after progress bar
-        success_count = 0
-        failed_count = 0
+        successes = 0
         total_requests = 0
-        errors = []
-
-        for success, message, req_count, filename in results:
-            if success:
-                success_count += 1
-                total_requests += req_count
-            else:
-                failed_count += 1
-                errors.append(f"{filename}: {message}")
-
-        # Show successful files
-        print("Successful:")
-        for success, message, req_count, filename in results:
-            if success:
-                print(f"  [✓] {filename}: {message}")
-
-        # Show failed files
-        if failed_count > 0:
-            print("\nFailed:")
-            for success, message, req_count, filename in results:
-                if not success:
-                    print(f"  [✗] {filename}: {message}")
-
-        print("\nSummary:")
-        print(f"  Added: {success_count} files")
-        if failed_count > 0:
-            print(f"  Skipped: {failed_count} files")
-        print(f"  Total requests: {total_requests:,}")
+        for success, message, count, filename in results:
+            print(f"  [{'✓' if success else '✗'}] {filename}: {message}")
+            successes += int(success)
+            total_requests += count
+        print(f"Added: {successes} files")
+        print(f"Total requests: {total_requests:,}")
+        if successes != len(results):
+            sys.exit(1)
 
     def cmd_files_remove(self, args) -> None:
         """Remove a session file."""
@@ -559,13 +438,8 @@ class Manager:
         async def do_remove():
             async with Database(self.db_path) as db:
                 tracker = FileTracker(db)
-                file_id = await tracker.resolve_file_id(args.identifier)
-
-                if file_id is None:
-                    print(f"Error: File not found: {args.identifier}")
-                    sys.exit(1)
-
-                file_info = await tracker.get_file_info(file_id)
+                file_info = await tracker.require_file(args.identifier)
+                file_id = file_info["id"]
 
                 print(f"Removing file: {file_info['filename']} (ID: {file_id})")
 
@@ -583,16 +457,14 @@ class Manager:
                 else:
                     print()
                     print(f"File still exists at: {file_info['file_path']}")
-                    print(
-                        f"To delete the file, use: hc-mcp files remove {file_id} --delete-file"
-                    )
+                    print(f"To delete the file, use: hc-mcp files remove {file_id} --delete-file")
 
         asyncio.run(do_remove())
 
     def cmd_files_info(self, args) -> None:
         """Show detailed file information."""
+
         from .file_tracker import FileTracker
-        from datetime import datetime
 
         if not self.db_path.exists():
             print(f"Error: Database not found: {self.db_path}")
@@ -601,13 +473,8 @@ class Manager:
         async def do_info():
             async with Database(self.db_path) as db:
                 tracker = FileTracker(db)
-                file_id = await tracker.resolve_file_id(args.identifier)
-
-                if file_id is None:
-                    print(f"Error: File not found: {args.identifier}")
-                    sys.exit(1)
-
-                file_info = await tracker.get_file_info(file_id)
+                file_info = await tracker.require_file(args.identifier)
+                file_id = file_info["id"]
 
                 # Get additional statistics
                 conn = await db.connect()
@@ -687,13 +554,13 @@ class Manager:
                     for ct, count in content_breakdown[:5]:
                         print(f"  {ct or 'unknown'}: {count}")
 
-                if time_range and time_range[0] and time_range[1]:
-                    first_ts = datetime.fromtimestamp(time_range[0] / 1000)
-                    last_ts = datetime.fromtimestamp(time_range[1] / 1000)
+                if time_range and None not in time_range:
+                    first_ts = _display_time(time_range[0])
+                    last_ts = _display_time(time_range[1])
                     duration = (time_range[1] - time_range[0]) / 1000
                     print("\nTime Range:")
-                    print(f"  First: {first_ts.strftime('%Y-%m-%d %H:%M:%S')}")
-                    print(f"  Last: {last_ts.strftime('%Y-%m-%d %H:%M:%S')}")
+                    print(f"  First: {first_ts}")
+                    print(f"  Last: {last_ts}")
                     print(f"  Duration: {duration:.1f}s")
 
                 if top_hosts:
@@ -705,9 +572,8 @@ class Manager:
 
     def cmd_files_reindex(self, args) -> None:
         """Reindex session file(s) with async parallel processing."""
-        from ..hc_parser import HttpCatcherScanner
-        from .indexer import Indexer
         from .file_tracker import FileTracker
+        from .indexer import Indexer
 
         if not self.db_path.exists():
             print(f"Error: Database not found: {self.db_path}")
@@ -717,8 +583,8 @@ class Manager:
             from tqdm.asyncio import tqdm as async_tqdm
 
             async with Database(self.db_path) as db:
+                await db.initialize()
                 tracker = FileTracker(db)
-                scanner = HttpCatcherScanner.default()
 
                 # Determine files to reindex
                 if args.all:
@@ -732,25 +598,23 @@ class Manager:
                         print("Error: Must specify file ID/name or --all")
                         sys.exit(1)
 
-                    file_id = await tracker.resolve_file_id(args.identifier)
-                    if file_id is None:
-                        print(f"Error: File not found: {args.identifier}")
-                        sys.exit(1)
-
-                    file_info = await tracker.get_file_info(file_id)
+                    file_info = await tracker.require_file(args.identifier)
                     files_to_reindex = [file_info]
                     print(f"Reindexing: {file_info['filename']}")
+
+                workers = asyncio.Semaphore(4)
 
                 # Reindex files in parallel with async
                 async def reindex_file(file_info: dict) -> tuple[bool, str, int]:
                     try:
-                        indexer = Indexer(db, scanner)
+                        indexer = Indexer(db)
                         file_path = Path(file_info["file_path"])
 
                         if not file_path.exists():
                             return False, f"{file_info['filename']}: File not found", 0
 
-                        result = await indexer.index_file(file_path, force_reindex=True)
+                        async with workers:
+                            result = await indexer.index_file(file_path, force_reindex=True)
                         return (
                             True,
                             f"{file_info['filename']}: {result['requests_added']} requests",
@@ -802,12 +666,13 @@ class Manager:
         print(f"  Success: {success_count}")
         print(f"  Failed: {failed_count}")
         print(f"  Total requests: {total_requests:,}")
+        if failed_count:
+            sys.exit(1)
 
     def cmd_files_check(self, args) -> None:
         """Check consistency between DB and filesystem."""
-        from ..hc_parser import HttpCatcherScanner
-        from .indexer import Indexer
         from .file_tracker import FileTracker
+        from .indexer import Indexer
 
         if not self.db_path.exists():
             print(f"Error: Database not found: {self.db_path}")
@@ -829,9 +694,7 @@ class Manager:
                 if issues["orphaned"]:
                     print("Orphaned (in DB, but file missing):")
                     for f in issues["orphaned"]:
-                        print(
-                            f"  - {f['filename']} (ID: {f['id']}, {f['request_count']} requests)"
-                        )
+                        print(f"  - {f['filename']} (ID: {f['id']}, {f['request_count']} requests)")
                     print()
 
                 # Modified
@@ -847,10 +710,12 @@ class Manager:
                 print(f"  Orphaned: {len(issues['orphaned'])} files")
                 print(f"  Modified: {len(issues['modified'])} files")
                 print()
-                print("Run with --fix to automatically fix these issues.")
-
-                if args.fix:
+                if not args.fix:
+                    print("Run with --fix to automatically fix these issues.")
+                else:
                     print("\nFixing issues...")
+                    await db.initialize()
+                    failed = False
 
                     # Remove orphaned
                     for f in issues["orphaned"]:
@@ -859,21 +724,21 @@ class Manager:
 
                     # Reindex modified
                     if issues["modified"]:
-                        scanner = HttpCatcherScanner.default()
-                        indexer = Indexer(db, scanner)
+                        indexer = Indexer(db)
 
                         for f in issues["modified"]:
                             try:
                                 file_path = Path(f["file_path"])
-                                result = await indexer.index_file(
-                                    file_path, force_reindex=True
-                                )
+                                result = await indexer.index_file(file_path, force_reindex=True)
                                 print(
                                     f"  ✓ Reindexed: {f['filename']} ({result['requests_added']} requests)"
                                 )
                             except Exception as e:
+                                failed = True
                                 print(f"  ✗ Failed to reindex {f['filename']}: {e}")
 
+                    if failed:
+                        sys.exit(1)
                     print("\n✓ Issues fixed")
 
         asyncio.run(do_check())
@@ -910,7 +775,7 @@ class Manager:
     # ====== SEARCH Commands ======
     def cmd_search(self, args) -> None:
         """Search requests with filters."""
-        from .query_engine import QueryEngine, SearchFilters, HeaderFilter, CookieFilter
+        from .query_engine import CookieFilter, HeaderFilter, QueryEngine, SearchFilters
 
         if not self.db_path.exists():
             print("Error: Database not initialized")
@@ -949,9 +814,7 @@ class Manager:
             for h in args.header:
                 if ":" in h:
                     key, value = h.split(":", 1)
-                    hf = HeaderFilter(
-                        key=key if key else None, value=value if value else None
-                    )
+                    hf = HeaderFilter(key=key if key else None, value=value if value else None)
                     filters.headers.append(hf)
 
         # Cookie filters
@@ -959,9 +822,7 @@ class Manager:
             for c in args.cookie:
                 if ":" in c:
                     key, value = c.split(":", 1)
-                    cf = CookieFilter(
-                        key=key if key else None, value=value if value else None
-                    )
+                    cf = CookieFilter(key=key if key else None, value=value if value else None)
                     filters.cookies.append(cf)
 
         # Body search
@@ -1030,15 +891,13 @@ class Manager:
 
                 print(f"{req_id:<8} {method:<8} {status:<8} {host:<30} {path:<40}")
 
-            print(
-                f"\nShowing {args.offset + 1}-{args.offset + len(results)} of {total}"
-            )
+            print(f"\nShowing {args.offset + 1}-{args.offset + len(results)} of {total}")
 
     # ====== STATS Commands ======
     def cmd_stats(self, args) -> None:
         """Show statistics."""
-        from .query_engine import QueryEngine
         from .file_tracker import FileTracker
+        from .query_engine import QueryEngine
 
         if not self.db_path.exists():
             print("Error: Database not initialized")
@@ -1103,12 +962,9 @@ class Manager:
                 print()
 
             # Time range
-            if stats["time_range"]["start"]:
-                from datetime import datetime
-
-                # Convert milliseconds to seconds
-                start = datetime.fromtimestamp(stats["time_range"]["start"] / 1000)
-                end = datetime.fromtimestamp(stats["time_range"]["end"] / 1000)
+            if stats["time_range"]["start"] is not None:
+                start = _display_time(stats["time_range"]["start"])
+                end = _display_time(stats["time_range"]["end"])
                 print(f"Time Range: {start} to {end}\n")
 
             # Duration stats
@@ -1122,9 +978,7 @@ class Manager:
             # Body sizes
             print("Body Sizes:")
             print(f"  Total Request: {stats['body_sizes']['total_req_bytes']:,} bytes")
-            print(
-                f"  Total Response: {stats['body_sizes']['total_resp_bytes']:,} bytes"
-            )
+            print(f"  Total Response: {stats['body_sizes']['total_resp_bytes']:,} bytes")
             print(f"  Avg Request: {stats['body_sizes']['avg_req_bytes']:.2f} bytes")
             print(f"  Avg Response: {stats['body_sizes']['avg_resp_bytes']:.2f} bytes")
 
@@ -1144,16 +998,9 @@ class Manager:
                 engine = QueryEngine(db)
 
                 if args.prefix:
-                    # Autocomplete mode
-                    keys = await engine.autocomplete_key(
-                        args.prefix, args.type, args.limit
-                    )
-                else:
-                    # List all mode
-                    keys = await engine.get_available_keys(args.type)
-                    if args.limit:
-                        keys = keys[: args.limit]
-                return keys
+                    return await engine.autocomplete_key(args.prefix, args.type, args.limit)
+                keys = await engine.get_available_keys(args.type)
+                return keys[: args.limit] if args.limit else keys
 
         keys = asyncio.run(do_keys())
 
@@ -1195,9 +1042,7 @@ class Manager:
         async def do_details():
             async with Database(self.db_path) as db:
                 fetcher = DetailFetcher(db)
-                details = await fetcher.get_request_details(
-                    args.request_id, detail_level
-                )
+                details = await fetcher.get_request_details(args.request_id, detail_level)
                 return details
 
         details = asyncio.run(do_details())
@@ -1224,7 +1069,6 @@ class Manager:
             print(json.dumps(make_json_safe(details), indent=2))
         else:
             # Pretty format
-            from datetime import datetime
 
             print("\n" + "=" * 80)
             print(f"REQUEST DETAILS - ID {details['id']}")
@@ -1237,14 +1081,12 @@ class Manager:
             print(f"Path: {details['path']}")
             print(f"Status: {details['status_code']}")
 
-            if details.get("req_timestamp"):
-                # Convert milliseconds to seconds
-                req_time = datetime.fromtimestamp(details["req_timestamp"] / 1000)
+            if details.get("req_timestamp") is not None:
+                req_time = _display_time(details["req_timestamp"])
                 print(f"Request Time: {req_time}")
 
-            if details.get("resp_timestamp"):
-                # Convert milliseconds to seconds
-                resp_time = datetime.fromtimestamp(details["resp_timestamp"] / 1000)
+            if details.get("resp_timestamp") is not None:
+                resp_time = _display_time(details["resp_timestamp"])
                 print(f"Response Time: {resp_time}")
 
             if details.get("duration_ms") is not None:
@@ -1282,16 +1124,13 @@ class Manager:
                                     import json
 
                                     json_obj = json.loads(body_str)
-                                    body_str = json.dumps(
-                                        json_obj, indent=2, ensure_ascii=False
-                                    )
+                                    body_str = json.dumps(json_obj, indent=2, ensure_ascii=False)
                                 except Exception:
                                     pass  # Not valid JSON, use raw string
 
                             if not args.full_body and len(body_str) > 1000:
                                 body_str = (
-                                    body_str[:1000]
-                                    + f"\n... ({len(body) - 1000} more bytes)"
+                                    body_str[:1000] + f"\n... ({len(body) - 1000} more bytes)"
                                 )
                             print(body_str)
                         except Exception:
@@ -1309,9 +1148,7 @@ class Manager:
                 print("-" * 80)
 
                 print(f"\nContent-Type: {details.get('resp_content_type', 'N/A')}")
-                print(
-                    f"Content Category: {details.get('resp_content_category', 'N/A')}"
-                )
+                print(f"Content Category: {details.get('resp_content_category', 'N/A')}")
                 print(f"Body Size: {details['response']['body_size']} bytes")
 
                 print("\nHeaders:")
@@ -1337,16 +1174,13 @@ class Manager:
                                     import json
 
                                     json_obj = json.loads(body_str)
-                                    body_str = json.dumps(
-                                        json_obj, indent=2, ensure_ascii=False
-                                    )
+                                    body_str = json.dumps(json_obj, indent=2, ensure_ascii=False)
                                 except Exception:
                                     pass  # Not valid JSON, use raw string
 
                             if not args.full_body and len(body_str) > 1000:
                                 body_str = (
-                                    body_str[:1000]
-                                    + f"\n... ({len(body) - 1000} more bytes)"
+                                    body_str[:1000] + f"\n... ({len(body) - 1000} more bytes)"
                                 )
                             print(body_str)
                         except Exception:

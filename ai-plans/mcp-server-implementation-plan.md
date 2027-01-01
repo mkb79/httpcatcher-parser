@@ -1,7 +1,7 @@
 # MCP Server Implementation Plan
 
 **Date:** 2025-01-07
-**Status:** Planning Phase
+**Status:** Historical proposal. See [the implementation guide](../ASYNC_IMPLEMENTATION.md) for the current design.
 **Target:** Add optional MCP server to httpcatcher-parser package
 
 ---
@@ -980,10 +980,10 @@ hc-mcp db stats
 ## Dependencies
 
 ### Core (always required)
-- `brotli>=1.1.0` - Decompression support
+- `brotli>=1.2.0` - Decompression support
 
 ### MCP Extra ([mcp])
-- `mcp>=0.9.0` - MCP SDK
+- `mcp>=1.21,<2` - MCP SDK
 
 ### Development ([dev])
 - `pytest>=7.0`
@@ -1050,7 +1050,7 @@ hc-mcp db stats
 - Follow conventional commit format: `feat:`, `fix:`, `docs:`, etc.
 - Use snake_case for Python code
 - Use kebab-case for CLI commands
-- Target Python 3.10+ (as per project requirements)
+- Target Python 3.11–3.15
 
 ---
 

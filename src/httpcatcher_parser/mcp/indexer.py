@@ -1,164 +1,20 @@
-"""Async session file indexer - parses files and populates database."""
+"""Build the SQLite search index from length-prefixed HTTP Catcher frames."""
 
 from __future__ import annotations
 
-import brotli
-import gzip
+import asyncio
 import json
-import zlib
-from dataclasses import dataclass, field
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Optional
+from typing import Literal
+from urllib.parse import urlsplit
 
-from ..hc_parser import (
-    ConnectionFrame,
-    HttpCatcherScanner,
-    RequestBody,
-    RequestHeader,
-    RequestMainInfo,
-    ResponseBody,
-    ResponseHeader,
-)
+from ..content import DEFAULT_MAX_DECODED_BYTES, ContentError, decode_content
+from ..frames import FrameType, iter_frames
+from ..session import BodyIndex, Exchange, Session
 from .content_analyzer import categorize_content_type
 from .database import Database
-
-
-@dataclass
-class RequestAggregation:
-    """Aggregates all data for a single request."""
-
-    request_id: int
-    connection_id: Optional[int] = None
-
-    # Request data
-    req_header_ts: Optional[int] = None
-    req_header_payload: Optional[bytes] = None
-    req_bodies: list[bytes] = field(default_factory=list)
-
-    # Response data
-    resp_header_ts: Optional[int] = None
-    resp_header_payload: Optional[bytes] = None
-    resp_bodies: list[bytes] = field(default_factory=list)
-    resp_last_ts: Optional[int] = None
-
-    # RMI timestamp
-    rmi_ts_leading: Optional[int] = None
-
-    # Derived fields
-    method: Optional[str] = None
-    url: Optional[str] = None
-    host: Optional[str] = None
-    path: Optional[str] = None
-    status_code: Optional[int] = None
-
-
-class KeyIndexer:
-    """Manages normalized key lookup with caching (async version)."""
-
-    def __init__(self, db: Database, prefetch: bool = True):
-        self.db = db
-        self._header_cache: dict[str, int] = {}
-        self._cookie_cache: dict[str, int] = {}
-        self._prefetch_done = False
-        self._should_prefetch = prefetch
-
-    async def ensure_prefetch(self):
-        """Ensure prefetch is done (call once at start)."""
-        if self._should_prefetch and not self._prefetch_done:
-            await self._prefetch_keys()
-            self._prefetch_done = True
-
-    async def get_or_create_header_key(self, name: str) -> int:
-        """Get or create header key ID (race-condition safe)."""
-        if name in self._header_cache:
-            return self._header_cache[name]
-
-        conn = await self.db.connect()
-
-        # Use INSERT OR IGNORE to handle race conditions in parallel processing
-        await conn.execute(
-            "INSERT OR IGNORE INTO header_keys (name, name_lower, usage_count) VALUES (?, ?, 0)",
-            (name, name.lower()),
-        )
-
-        # Always SELECT to get the ID (whether we inserted it or it already existed)
-        cursor = await conn.execute(
-            "SELECT id FROM header_keys WHERE name = ?", (name,)
-        )
-        row = await cursor.fetchone()
-        key_id = row[0]
-
-        self._header_cache[name] = key_id
-        return key_id
-
-    async def get_or_create_cookie_key(self, name: str) -> int:
-        """Get or create cookie key ID (race-condition safe)."""
-        if name in self._cookie_cache:
-            return self._cookie_cache[name]
-
-        conn = await self.db.connect()
-
-        # Use INSERT OR IGNORE to handle race conditions in parallel processing
-        await conn.execute(
-            "INSERT OR IGNORE INTO cookie_keys (name, name_lower, usage_count) VALUES (?, ?, 0)",
-            (name, name.lower()),
-        )
-
-        # Always SELECT to get the ID (whether we inserted it or it already existed)
-        cursor = await conn.execute(
-            "SELECT id FROM cookie_keys WHERE name = ?", (name,)
-        )
-        row = await cursor.fetchone()
-        key_id = row[0]
-
-        self._cookie_cache[name] = key_id
-        return key_id
-
-    async def _prefetch_keys(self):
-        """Prefetch all existing keys into cache for faster lookups."""
-        conn = await self.db.connect()
-
-        # Prefetch header keys
-        cursor = await conn.execute("SELECT name, id FROM header_keys")
-        async for row in cursor:
-            name, key_id = row
-            self._header_cache[name] = key_id
-
-        # Prefetch cookie keys
-        cursor = await conn.execute("SELECT name, id FROM cookie_keys")
-        async for row in cursor:
-            name, key_id = row
-            self._cookie_cache[name] = key_id
-
-
-def _parse_headers(
-    payload: Optional[bytes],
-) -> tuple[Optional[str], list[tuple[str, str]]]:
-    """Parse HTTP header blob into start line and header pairs."""
-    if not payload:
-        return None, []
-
-    try:
-        head, _rest = payload.split(b"\r\n\r\n", 1)
-    except ValueError:
-        head = payload
-
-    try:
-        text = head.decode("latin-1", "replace")
-    except Exception:
-        return None, []
-
-    lines = text.split("\r\n")
-    first = lines[0] if lines else None
-
-    pairs: list[tuple[str, str]] = []
-    for ln in lines[1:]:
-        if not ln or ":" not in ln:
-            continue
-        k, v = ln.split(":", 1)
-        pairs.append((k.strip(), v.strip()))
-
-    return first, pairs
+from .file_tracker import FileTracker, compute_file_hash
 
 
 def _parse_cookies_from_headers(
@@ -224,271 +80,200 @@ def _parse_set_cookies(headers: list[tuple[str, str]]) -> list[dict]:
     return cookies
 
 
-def _parse_request_line(line: Optional[str]) -> tuple[Optional[str], Optional[str]]:
-    """Parse request start line."""
-    if not line:
-        return None, None
-    parts = line.split(" ")
-    if len(parts) >= 2:
-        return parts[0], parts[1]  # method, url
-    return None, None
+def _read_frames(bodies: BodyIndex) -> Session:
+    session = Session(keep_bodies=False)
+    for frame in iter_frames(bodies.source):
+        session.add(frame)
+        bodies.add(frame)
+    return session
 
 
-def _parse_status_line(line: Optional[str]) -> Optional[int]:
-    """Parse response status line."""
-    if not line or not line.startswith("HTTP/"):
-        return None
-    parts = line.split(" ", 2)
-    if len(parts) >= 2 and parts[1].isdigit():
-        return int(parts[1])
-    return None
+def _body(bodies: BodyIndex, exchange: Exchange, kind: FrameType) -> bytes:
+    message = exchange.request if kind is FrameType.REQUEST_BODY else exchange.response
+    if not message.body_size:
+        return b""
+    if encoding := message.content_encoding:
+        try:
+            _, data = decode_content(
+                bodies.chunks(exchange.id, kind),
+                encoding,
+                limit=DEFAULT_MAX_DECODED_BYTES,
+                include_payload=True,
+            )
+            return data or b""
+        except ContentError:
+            # Decoding can consume part of the stream. Read the original ranges again.
+            pass
+    return b"".join(bodies.chunks(exchange.id, kind))
+
+
+def _endpoint(exchange: Exchange) -> tuple[str | None, int | None, str | None]:
+    target = exchange.target
+    path = target if target.startswith("/") else None
+    dest = exchange.connection.destination if exchange.connection else None
+    host = dest.host.decode("utf-8", "replace") if dest and dest.host else None
+    port = dest.port if dest else None
+    try:
+        if path is None and "://" in target:
+            parts = urlsplit(target)
+            path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+            host = parts.hostname or host
+            port = parts.port if parts.port is not None else port
+        elif host is None and (authority := exchange.request.header("Host")):
+            parts = urlsplit("//" + authority)
+            host, port = parts.hostname, parts.port
+    except ValueError:
+        # Keep the raw target even if a captured authority is malformed.
+        pass
+    return host, port, path
+
+
+def _timestamp(value: int | None) -> int | None:
+    # Unsigned wire timestamps may exceed SQLite's signed INTEGER range.
+    return value if value is not None and value < 2**63 else None
+
+
+def _pairs_json(pairs: list[tuple[str, str]]) -> str:
+    return json.dumps([{"name": name, "value": value} for name, value in pairs])
 
 
 class Indexer:
-    """Indexes session files into database (async version)."""
+    """Replace one file and its search data in a single transaction."""
 
-    def __init__(self, db: Database, scanner: HttpCatcherScanner):
+    def __init__(self, db: Database):
         self.db = db
-        self.scanner = scanner
 
-    async def index_file(self, file_path: Path, force_reindex: bool = False) -> dict:
-        """Index a session file.
+    async def index_file(
+        self, file_path: Path, force_reindex: bool = False, *, reject_duplicate: bool = False
+    ) -> dict:
+        file_path = file_path.absolute()
+        before = file_path.stat()
+        file_hash = await compute_file_hash(file_path)
+        tracker = FileTracker(self.db)
 
-        Args:
-            file_path: Path to session file
-            force_reindex: If True, delete old entries and re-index
+        # A shared SQLite connection has one transaction, even across asyncio tasks.
+        async with self.db.index_lock:
+            conn = await self.db.connect()
+            if not force_reindex:
+                existing = await tracker.indexed_id(file_path, file_hash)
+                if existing is not None:
+                    return {
+                        "indexed": False,
+                        "requests_added": 0,
+                        "file_id": existing,
+                        "reason": "unchanged",
+                    }
 
-        Returns:
-            Dict with indexing results
-        """
-        if not file_path.exists():
-            raise FileNotFoundError(f"File not found: {file_path}")
+            with file_path.open("rb") as source:
+                bodies = BodyIndex(source)
+                session = await asyncio.to_thread(_read_frames, bodies)
+                try:
+                    await conn.execute("BEGIN IMMEDIATE")
+                    if reject_duplicate and (
+                        duplicate := await tracker.find_duplicate_by_hash(file_hash)
+                    ):
+                        raise ValueError(f"Duplicate of {duplicate['file_path']}")
+                    file_id = await tracker.record_file(file_path, file_hash)
+                    await conn.execute("DELETE FROM requests WHERE file_id = ?", (file_id,))
+                    await self._bulk_insert(file_id, session, bodies)
+                    after = file_path.stat()
+                    if (
+                        (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+                        or before.st_size != after.st_size
+                        or before.st_mtime_ns != after.st_mtime_ns
+                    ):
+                        raise OSError("Session changed during indexing")
+                    await conn.commit()
+                except BaseException:
+                    await conn.rollback()
+                    raise
 
-        # Import FileTracker here to avoid circular import
-        from .file_tracker import FileTracker
+        return {"indexed": True, "requests_added": len(session.exchanges), "file_id": file_id}
 
-        file_tracker = FileTracker(self.db)
-
-        # Check if reindex needed
-        if not force_reindex and not await file_tracker.file_needs_reindex(file_path):
-            file_id = await file_tracker.resolve_file_id(str(file_path))
-            return {
-                "indexed": False,
-                "requests_added": 0,
-                "file_id": file_id,
-                "reason": "unchanged",
-            }
-
-        # Add/update file in tracker
-        file_id = await file_tracker.add_file(file_path)
-
-        # Delete old requests if exists
+    async def _key_ids(
+        self, table: Literal["header_keys", "cookie_keys"], names: set[str]
+    ) -> dict[str, int]:
+        """Resolve normalized names in bulk within the file transaction."""
+        if not names:
+            return {}
         conn = await self.db.connect()
-        await conn.execute("DELETE FROM requests WHERE file_id = ?", (file_id,))
+        await conn.executemany(
+            f"INSERT OR IGNORE INTO {table} (name, name_lower) VALUES (?, ?)",
+            ((name, name.lower()) for name in sorted(names)),
+        )
+        cursor = await conn.execute(f"SELECT name, id FROM {table}")
+        return {name: key_id async for name, key_id in cursor if name in names}
 
-        # Parse and aggregate requests
-        aggregations = self._parse_file(file_path)
+    async def _bulk_insert(self, file_id: int, session: Session, bodies: BodyIndex) -> None:
+        if not session.exchanges:
+            return
 
-        # Batch insert into database
-        requests_added = await self._bulk_insert(file_id, aggregations)
+        header_names: set[str] = set()
+        cookie_names: set[str] = set()
+        cookies_data = {}
 
-        return {"indexed": True, "requests_added": requests_added, "file_id": file_id}
-
-    def _parse_file(self, file_path: Path) -> dict[int, RequestAggregation]:
-        """Parse file and aggregate by request_id."""
-        aggregations: dict[int, RequestAggregation] = {}
-        connections: dict[int, ConnectionFrame] = {}
-
-        for item in self.scanner.scan(str(file_path)):
-            if isinstance(item, ConnectionFrame):
-                connections[item.connection_id] = item
-
-            elif isinstance(item, RequestMainInfo):
-                agg = aggregations.setdefault(
-                    item.request_id, RequestAggregation(item.request_id)
-                )
-                agg.connection_id = item.connection_id
-                agg.rmi_ts_leading = item.ts_leading
-
-            elif isinstance(item, RequestHeader):
-                agg = aggregations.setdefault(
-                    item.request_id, RequestAggregation(item.request_id)
-                )
-                agg.req_header_ts = item.ts_post
-                agg.req_header_payload = item.payload
-
-                # Parse request line
-                first, _ = _parse_headers(item.payload)
-                method, url = _parse_request_line(first)
-                agg.method = method
-                agg.url = url
-
-            elif isinstance(item, RequestBody):
-                agg = aggregations.setdefault(
-                    item.request_id, RequestAggregation(item.request_id)
-                )
-                if item.payload:
-                    agg.req_bodies.append(item.payload)
-
-            elif isinstance(item, ResponseHeader):
-                agg = aggregations.setdefault(
-                    item.request_id, RequestAggregation(item.request_id)
-                )
-                agg.resp_header_ts = item.ts_post
-                agg.resp_header_payload = item.payload
-
-                # Parse status line
-                first, _ = _parse_headers(item.payload)
-                agg.status_code = _parse_status_line(first)
-
-            elif isinstance(item, ResponseBody):
-                agg = aggregations.setdefault(
-                    item.request_id, RequestAggregation(item.request_id)
-                )
-                if item.payload:
-                    agg.resp_bodies.append(item.payload)
-                agg.resp_last_ts = item.ts_post
-
-        # Enrich with connection data
-        for agg in aggregations.values():
-            if agg.connection_id and agg.connection_id in connections:
-                conn = connections[agg.connection_id]
-                agg.host = conn.host
-                if agg.url and agg.url.startswith("/"):
-                    agg.path = agg.url
-                    agg.url = f"https://{conn.host}{agg.url}"
-
-        return aggregations
-
-    async def _bulk_insert(
-        self, file_id: int, aggregations: dict[int, RequestAggregation]
-    ) -> int:
-        """Bulk insert aggregated data into database."""
-        if not aggregations:
-            return 0
-
-        key_indexer = KeyIndexer(self.db)
-        await key_indexer.ensure_prefetch()
-
-        # Prepare batch data for requests
-        requests_batch = []
-        # We'll collect headers/cookies data with original_request_id as key
-        headers_data = {}  # original_request_id -> (req_headers, resp_headers)
-        cookies_data = {}  # original_request_id -> (req_cookies, resp_cookies_list)
-
-        for req_id, agg in aggregations.items():
-            # Parse headers
-            _, req_headers = _parse_headers(agg.req_header_payload)
-            _, resp_headers = _parse_headers(agg.resp_header_payload)
-
-            # Get content types
-            req_ct = next(
-                (v for k, v in req_headers if k.lower() == "content-type"), None
-            )
-            resp_ct = next(
-                (v for k, v in resp_headers if k.lower() == "content-type"), None
-            )
-            resp_ct_category = categorize_content_type(resp_ct)
-
-            # Serialize headers/cookies to JSON for quick detail retrieval
-            req_headers_json = json.dumps(
-                [{"name": k, "value": v} for k, v in req_headers]
-            )
-            resp_headers_json = json.dumps(
-                [{"name": k, "value": v} for k, v in resp_headers]
-            )
-
-            req_cookies = _parse_cookies_from_headers(req_headers)
-            resp_cookies_list = _parse_set_cookies(resp_headers)
-            req_cookies_json = json.dumps(
-                [{"name": n, "value": v} for n, v in req_cookies]
-            )
-            resp_cookies_json = json.dumps(resp_cookies_list)
-
-            # Body sizes and previews
-            req_body = b"".join(agg.req_bodies)
-            resp_body = b"".join(agg.resp_bodies)
-
-            # Decompress bodies if Content-Encoding indicates compression
-            req_encoding = self._detect_encoding(req_headers)
-            resp_encoding = self._detect_encoding(resp_headers)
-
-            if req_body and req_encoding:
-                req_body = self._try_decompress(req_body, req_encoding)
-
-            if resp_body and resp_encoding:
-                resp_body = self._try_decompress(resp_body, resp_encoding)
-
-            # Generate previews from decompressed bodies
-            req_body_preview = (
-                req_body[:500].decode("utf-8", "replace") if req_body else None
-            )
-            resp_body_preview = (
-                resp_body[:500].decode("utf-8", "replace") if resp_body else None
-            )
-
-            # Calculate duration
-            duration_ms = None
-            if agg.req_header_ts and agg.resp_header_ts:
-                duration_ms = agg.resp_header_ts - agg.req_header_ts
-
-            # Insert request (without id - will be auto-generated)
-            requests_batch.append(
-                (
+        def rows() -> Iterator[tuple]:
+            # SQLite consumes this iterator on aiosqlite's worker thread. Only the
+            # current exchange needs its decoded bodies in memory.
+            for exchange in session.exchanges.values():
+                req, resp = exchange.request, exchange.response
+                host, port, path = _endpoint(exchange)
+                sent = _timestamp(req.first_ms)
+                received = _timestamp(exchange.response_ms)
+                duration = None
+                if sent is not None and received is not None and received >= sent:
+                    duration = received - sent
+                req_cookies = _parse_cookies_from_headers(req.headers)
+                resp_cookies = _parse_set_cookies(resp.headers)
+                cookies_data[exchange.id] = (req_cookies, resp_cookies)
+                header_names.update(name for name, _ in req.headers)
+                header_names.update(name for name, _ in resp.headers)
+                cookie_names.update(name for name, _ in req_cookies)
+                cookie_names.update(cookie["name"] for cookie in resp_cookies)
+                req_body = _body(bodies, exchange, FrameType.REQUEST_BODY)
+                resp_body = _body(bodies, exchange, FrameType.RESPONSE_BODY)
+                resp_type = resp.header("Content-Type")
+                yield (
                     file_id,
-                    req_id,  # file_id, original_request_id
-                    agg.method,
-                    agg.url,
-                    agg.host,
-                    agg.path,
-                    agg.status_code,
-                    agg.req_header_ts,
-                    agg.resp_header_ts,
-                    duration_ms,
-                    agg.connection_id,
-                    None,  # port TODO: get from connection
-                    req_ct,
-                    resp_ct,
-                    resp_ct_category,
-                    req_headers_json,
-                    resp_headers_json,
-                    req_cookies_json,
-                    resp_cookies_json,
+                    exchange.id,
+                    exchange.method or None,
+                    exchange.url or None,
+                    host,
+                    path,
+                    exchange.status,
+                    sent,
+                    received,
+                    duration,
+                    exchange.connection.id if exchange.connection else None,
+                    port,
+                    req.header("Content-Type"),
+                    resp_type,
+                    categorize_content_type(resp_type),
+                    _pairs_json(req.headers),
+                    _pairs_json(resp.headers),
+                    _pairs_json(req_cookies),
+                    json.dumps(resp_cookies),
                     len(req_body),
                     len(resp_body),
-                    None,
-                    None,
-                    None,
-                    None,  # body offsets (kept for future file-based storage)
-                    req_body if req_body else None,  # req_body_blob
-                    resp_body if resp_body else None,  # resp_body_blob
-                    req_body_preview,
-                    resp_body_preview,
+                    req_body or None,
+                    resp_body or None,
+                    req_body[:500].decode("utf-8", "replace") if req_body else None,
+                    resp_body[:500].decode("utf-8", "replace") if resp_body else None,
                 )
-            )
 
-            # Store headers/cookies data for later insertion with correct db IDs
-            headers_data[req_id] = (req_headers, resp_headers)
-            cookies_data[req_id] = (req_cookies, resp_cookies_list)
-
-        # Insert requests - id will be auto-generated
         conn = await self.db.connect()
         await conn.executemany(
             """
             INSERT INTO requests (
                 file_id, original_request_id, method, url, host, path, status_code,
-                req_timestamp, resp_timestamp, duration_ms,
-                connection_id, port,
+                req_timestamp, resp_timestamp, duration_ms, connection_id, port,
                 req_content_type, resp_content_type, resp_content_category,
-                req_headers_json, resp_headers_json,
-                req_cookies_json, resp_cookies_json,
-                req_body_size, resp_body_size,
-                req_body_offset, resp_body_offset, req_body_length, resp_body_length,
-                req_body_blob, resp_body_blob,
+                req_headers_json, resp_headers_json, req_cookies_json, resp_cookies_json,
+                req_body_size, resp_body_size, req_body_blob, resp_body_blob,
                 req_body_preview, resp_body_preview
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            requests_batch,
+            rows(),
         )
 
         # Get the mapping of original_request_id -> new db id
@@ -497,38 +282,35 @@ class Indexer:
         )
         id_mapping = {orig_id: db_id async for db_id, orig_id in cursor}
 
-        # Now prepare headers/cookies batches with correct db IDs
+        header_ids = await self._key_ids("header_keys", header_names)
+        cookie_ids = await self._key_ids("cookie_keys", cookie_names)
         req_headers_batch = []
         resp_headers_batch = []
         req_cookies_batch = []
         resp_cookies_batch = []
 
-        for orig_req_id, (req_headers, resp_headers) in headers_data.items():
-            db_id = id_mapping.get(orig_req_id)
-            if not db_id:
-                continue
+        for orig_req_id, exchange in session.exchanges.items():
+            db_id = id_mapping[orig_req_id]
+            req_headers = exchange.request.headers
+            resp_headers = exchange.response.headers
+            req_cookies, resp_cookies_list = cookies_data[orig_req_id]
 
             # Insert headers with normalized keys
             for name, value in req_headers:
-                key_id = await key_indexer.get_or_create_header_key(name)
+                key_id = header_ids[name]
                 req_headers_batch.append((db_id, key_id, value))
 
             for name, value in resp_headers:
-                key_id = await key_indexer.get_or_create_header_key(name)
+                key_id = header_ids[name]
                 resp_headers_batch.append((db_id, key_id, value))
-
-        for orig_req_id, (req_cookies, resp_cookies_list) in cookies_data.items():
-            db_id = id_mapping.get(orig_req_id)
-            if not db_id:
-                continue
 
             # Insert cookies with normalized keys
             for name, value in req_cookies:
-                key_id = await key_indexer.get_or_create_cookie_key(name)
+                key_id = cookie_ids[name]
                 req_cookies_batch.append((db_id, key_id, value))
 
             for cookie in resp_cookies_list:
-                key_id = await key_indexer.get_or_create_cookie_key(cookie["name"])
+                key_id = cookie_ids[cookie["name"]]
                 resp_cookies_batch.append(
                     (
                         db_id,
@@ -571,70 +353,3 @@ class Indexer:
                 """,
                 resp_cookies_batch,
             )
-
-        await conn.commit()
-
-        return len(requests_batch)
-
-    @staticmethod
-    def _detect_encoding(headers: list[tuple[str, str]]) -> Optional[str]:
-        """Detect compression encoding from Content-Encoding header.
-
-        Args:
-            headers: List of header tuples (name, value)
-
-        Returns:
-            Encoding name: 'gzip', 'br', 'deflate', or None
-        """
-        for name, value in headers:
-            if name.lower() == "content-encoding":
-                value_lower = value.lower()
-                if "gzip" in value_lower:
-                    return "gzip"
-                elif "br" in value_lower:
-                    return "br"
-                elif "deflate" in value_lower:
-                    return "deflate"
-        return None
-
-    @staticmethod
-    def _try_decompress(data: bytes, encoding: Optional[str]) -> bytes:
-        """Try to decompress body based on content encoding.
-
-        Args:
-            data: Compressed body data
-            encoding: Detected encoding type ('gzip', 'br', 'deflate', or None)
-
-        Returns:
-            Decompressed data or original data if decompression fails
-        """
-        if not data or not encoding:
-            return data
-
-        if encoding == "gzip":
-            try:
-                return gzip.decompress(data)
-            except Exception:
-                pass
-
-        elif encoding == "br":
-            try:
-                return brotli.decompress(data)
-            except Exception:
-                pass
-
-        elif encoding == "deflate":
-            try:
-                return zlib.decompress(data)
-            except Exception:
-                pass
-
-        # If specific encoding failed, try all methods
-        for decompressor in [gzip.decompress, brotli.decompress, zlib.decompress]:
-            try:
-                return decompressor(data)
-            except Exception:
-                continue
-
-        # Return original if all fail
-        return data
