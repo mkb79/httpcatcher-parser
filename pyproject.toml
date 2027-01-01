@@ -1,9 +1,9 @@
 [project]
 name = "httpcatcher-parser"
-version = "0.1.0"
+version = "0.2.0"
 description = "Parser and HAR exporter for HTTP Catcher session files."
 authors = [{ name = "mkb79", email = "mkb79@hackitall.de" }]
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.16"
 readme = "README.md"
 license = "AGPL-3.0-only"
 keywords = [
@@ -17,13 +17,14 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: GNU Affero General Public License v3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
-    "brotli>=1.1.0",
+    "brotli>=1.2.0",
 ]
 
 [project.scripts]
@@ -45,3 +46,10 @@ build-backend = "hatchling.build"
 
 [tool.uv]
 required-version = ">=0.7.1"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
