@@ -69,6 +69,28 @@ class IndexTests(IsolatedAsyncioTestCase):
         self.assertEqual(metadata_only["req_body_size"], 2)
         self.assertNotIn("request", metadata_only)
 
+    async def test_reindex_preserves_file_id_sequence(self):
+        first = await self.indexer.index_file(self.path)
+        file_id = first["file_id"]
+        conn = await self.db.connect()
+
+        for force in (True, False):
+            with self.subTest(force=force):
+                if not force:
+                    self.path.write_bytes(EXAMPLE.replace(b"POST", b"HEAD"))
+                result = await self.indexer.index_file(self.path, force_reindex=force)
+                self.assertTrue(result["indexed"])
+                self.assertEqual(result["file_id"], file_id)
+                cursor = await conn.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name='session_files'"
+                )
+                self.assertEqual((await cursor.fetchone())[0], file_id)
+
+        self.assertEqual((await self.indexer.index_file(self.path))["reason"], "unchanged")
+        other = self.path.with_name("another.session")
+        other.write_bytes(EXAMPLE)
+        self.assertEqual((await self.indexer.index_file(other))["file_id"], file_id + 1)
+
     async def test_reordered_frames_interim_response_and_duplicate_headers(self):
         headers = b"POST /a?q=1 HTTP/1.1\r\nX-Item: a\r\nX-Item: b\r\nCookie: a=1; b=2\r\n\r\n"
         interim = b"HTTP/1.1 100 Continue\r\n\r\n"

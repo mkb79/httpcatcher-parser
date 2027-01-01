@@ -45,23 +45,40 @@ class FileTracker:
         """Record metadata inside the caller's indexing transaction."""
         stat = file_path.stat()
         conn = await self.db.connect()
+        metadata = {
+            "path": str(file_path),
+            "hash": file_hash,
+            "size": stat.st_size,
+            "modified": int(stat.st_mtime),
+            "indexed": int(time.time()),
+        }
+        # An UPSERT advances SQLite's AUTOINCREMENT sequence even on conflict.
+        # The caller holds a write transaction across both statements.
+        async with conn.execute(
+            """
+            UPDATE session_files
+            SET file_hash = :hash, file_size = :size, last_modified = :modified,
+                indexed_at = :indexed, status = 'active'
+            WHERE file_path = :path
+            RETURNING id
+            """,
+            metadata,
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row is not None:
+                return row[0]
+
         cursor = await conn.execute(
             """
             INSERT INTO session_files
                 (file_path, file_hash, file_size, last_modified, indexed_at, status)
-            VALUES (?, ?, ?, ?, ?, 'active')
-            ON CONFLICT(file_path) DO UPDATE SET
-                file_hash = excluded.file_hash, file_size = excluded.file_size,
-                last_modified = excluded.last_modified, indexed_at = excluded.indexed_at,
-                status = 'active'
-            RETURNING id
+            VALUES (:path, :hash, :size, :modified, :indexed, 'active')
             """,
-            (str(file_path), file_hash, stat.st_size, int(stat.st_mtime), int(time.time())),
+            metadata,
         )
-        row = await cursor.fetchone()
-        if row is None:
+        if cursor.lastrowid is None:
             raise RuntimeError("SQLite did not return a file ID")
-        return row[0]
+        return cursor.lastrowid
 
     async def find_duplicate_by_hash(self, file_hash: str) -> dict | None:
         """Check if a file with the same hash already exists.

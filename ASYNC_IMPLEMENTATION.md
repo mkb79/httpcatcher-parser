@@ -16,7 +16,7 @@ The directory importer limits concurrent work to four files. Hashing and copying
 | Field | Meaning |
 | --- | --- |
 | `id` | Database request ID used for lookup. Reindexing assigns new request IDs. |
-| `file_id` | Database ID of the session file. Reindexing the same path retains it. |
+| `file_id` | Database ID of the session file. Reindexing an existing path preserves its ID and leaves the file ID counter unchanged. |
 | `original_request_id` | Request ID from the frame header, scoped to the session. |
 | `connection_id` | Connection ID from request metadata. Connection and request IDs use separate namespaces. |
 | `url` | Reconstructed HTTP, HTTPS, WS or WSS URL when the destination, setup and category establish an origin. Otherwise the captured target is preserved. |
