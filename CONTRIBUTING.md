@@ -37,14 +37,19 @@ Run the unit tests and formatting checks from the project root.
 
 ```bash
 uv run python -m unittest discover -s tests
-uv run --extra mcp python -m unittest discover -s tests
-uvx ruff check src tests
-uvx ruff format --check src tests
+uv run --extra mcp --extra dev python -m unittest discover -s tests
+uv run --extra mcp --extra dev python -m pytest -q
+uvx ruff check src tests benchmarks
+uvx ruff format --check src tests benchmarks
 ```
 
-The second command also tests the optional SQLite index, management CLI and MCP server over stdio. The tests use synthetic sessions and temporary data directories.
+The second command also tests the optional SQLite index, management CLI and MCP server over stdio. The third command runs the same tests through pytest. The tests use synthetic sessions and temporary data directories.
 
 ---
+
+## Benchmark the optional index
+
+Run `uv run --locked --extra mcp python benchmarks/index_queries.py /path/to/index.db` against a populated, current index. This opens a read-only connection and reports median query times after one warm-up per case. The page measurement includes the additional row used for pagination and an exact count. The other columns measure each query separately. The report also measures slices at both ends of the largest response, masked method and host pages and counts, public key lookups and a reference lookup when repeated observations exist. Keep session files available for external body reads. The analysis benchmarks select applicable examples from the index. They print tool names and timings only, skipping cases with no suitable sample. Use the same input files, Python and SQLite versions when comparing revisions. Keep private captures, database files and local benchmark results outside the repository.
 
 ## Submitting changes
 

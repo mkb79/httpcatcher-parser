@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from importlib.util import find_spec
 from pathlib import Path
@@ -10,11 +11,11 @@ from pathlib import Path
 
 def main() -> None:
     """Main entry point for hc-mcp CLI."""
-    if any(find_spec(name) is None for name in ("mcp", "aiosqlite", "tqdm")):
+    if any(find_spec(name) is None for name in ("mcp", "tqdm")):
         sys.exit(
             "hc-mcp needs the mcp extra. Run 'uv run --extra mcp hc-mcp --help' from a checkout."
         )
-    from .manage import DEFAULT_DATA_DIR, Manager
+    from .manage import DEFAULT_DATA_DIR, run
 
     parser = argparse.ArgumentParser(
         prog="hc-mcp", description="HTTP Catcher MCP Server - Management and Query Tool"
@@ -53,13 +54,19 @@ def main() -> None:
     db_sub = db_parser.add_subparsers(dest="db_command", required=True)
 
     db_sub.add_parser("status", help="Show database status")
-    db_sub.add_parser("vacuum", help="Optimize database (VACUUM + ANALYZE)")
+    db_sub.add_parser("vacuum", help="Optimize database (VACUUM + PRAGMA optimize)")
     db_sub.add_parser("stats", help="Detailed statistics")
 
     reset_parser = db_sub.add_parser("reset", help="Reset database (delete all data)")
     reset_parser.add_argument("--confirm", action="store_true", help="Skip confirmation")
 
-    db_sub.add_parser("migrate", help="Run schema migrations")
+    rebuild = db_sub.add_parser(
+        "rebuild", help="Build a separate fresh index from the sessions directory"
+    )
+    rebuild.add_argument(
+        "--pattern", default="*", help="Filename pattern for managed session files"
+    )
+    rebuild.add_argument("--output", type=Path, required=True, help="New database filename")
 
     # ========================================================================
     # FILES Commands
@@ -94,6 +101,12 @@ def main() -> None:
     adddir_group.add_argument("--copy", action="store_true", default=True)
     adddir_group.add_argument("--move", action="store_true")
     adddir_group.add_argument("--link", action="store_true")
+
+    relocate_parser = files_sub.add_parser(
+        "relocate", help="Update the path of a verified, moved session"
+    )
+    relocate_parser.add_argument("file_id", type=int)
+    relocate_parser.add_argument("path", type=Path)
 
     # files remove
     remove_parser = files_sub.add_parser("remove", help="Remove a session file")
@@ -137,6 +150,11 @@ def main() -> None:
         help="Cookie filter (format: key:value or :value or key:)",
     )
     search_parser.add_argument("--body", help="Search in body content")
+    search_parser.add_argument(
+        "--redact",
+        action="store_true",
+        help="Limit URLs to origins and omit header values in output",
+    )
     search_parser.add_argument(
         "--file",
         action="append",
@@ -182,8 +200,12 @@ def main() -> None:
         default="full",
         help="Detail level",
     )
-    details_parser.add_argument(
+    payload = details_parser.add_mutually_exclusive_group()
+    payload.add_argument(
         "--full-body", action="store_true", help="Show complete body without truncation"
+    )
+    payload.add_argument(
+        "--redact", action="store_true", help="Limit URLs to origins, mask fields and omit bodies"
     )
     details_parser.add_argument(
         "--pretty-json",
@@ -195,88 +217,13 @@ def main() -> None:
     )
 
     # ========================================================================
-    # CONFIG Commands
-    # ========================================================================
-    config_parser = subparsers.add_parser("config", help="Configuration management")
-    config_sub = config_parser.add_subparsers(dest="config_command", required=True)
-
-    get_parser = config_sub.add_parser("get", help="Get configuration value")
-    get_parser.add_argument("key", nargs="?", help="Config key (omit to show all)")
-
-    set_parser = config_sub.add_parser("set", help="Set configuration value")
-    set_parser.add_argument("key", help="Config key")
-    set_parser.add_argument("value", help="Config value")
-
-    # ========================================================================
-    # Parse and Route
-    # ========================================================================
     args = parser.parse_args()
-
-    # Initialize manager
-    manager = Manager(args.data_dir)
-
-    # Route to appropriate handler
     try:
-        if args.command == "init":
-            manager.cmd_init(args)
-
-        elif args.command == "server":
-            manager.cmd_server(args)
-
-        elif args.command == "db":
-            if args.db_command == "status":
-                manager.cmd_db_status(args)
-            elif args.db_command == "vacuum":
-                manager.cmd_db_vacuum(args)
-            elif args.db_command == "stats":
-                manager.cmd_db_stats(args)
-            elif args.db_command == "reset":
-                manager.cmd_db_reset(args)
-            elif args.db_command == "migrate":
-                manager.cmd_db_migrate(args)
-
-        elif args.command == "files":
-            if args.files_command == "list":
-                manager.cmd_files_list(args)
-            elif args.files_command == "add":
-                manager.cmd_files_add(args)
-            elif args.files_command == "add-dir":
-                manager.cmd_files_add_dir(args)
-            elif args.files_command == "remove":
-                manager.cmd_files_remove(args)
-            elif args.files_command == "info":
-                manager.cmd_files_info(args)
-            elif args.files_command == "reindex":
-                manager.cmd_files_reindex(args)
-            elif args.files_command == "check":
-                manager.cmd_files_check(args)
-
-        elif args.command == "search":
-            manager.cmd_search(args)
-
-        elif args.command == "stats":
-            manager.cmd_stats(args)
-
-        elif args.command == "keys":
-            manager.cmd_keys(args)
-
-        elif args.command == "details":
-            manager.cmd_details(args)
-
-        elif args.command == "config":
-            if args.config_command == "get":
-                manager.cmd_config_get(args)
-            elif args.config_command == "set":
-                manager.cmd_config_set(args)
-
+        run(args)
     except KeyboardInterrupt:
-        print("\nInterrupted by user")
-        sys.exit(130)
-    except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
-        if "--debug" in sys.argv:
-            raise
-        sys.exit(1)
+        sys.exit("Interrupted by user")
+    except (ValueError, OSError, sqlite3.Error) as error:
+        sys.exit(f"Error: {error}")
 
 
 if __name__ == "__main__":

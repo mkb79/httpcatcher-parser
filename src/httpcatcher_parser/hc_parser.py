@@ -6,6 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .frames import DecodeError, Frame, iter_frames
+from .privacy import private_opener, redact_url
 from .session import Message, Session
 
 
@@ -30,7 +31,7 @@ def _message_stats(message: Message) -> dict:
     }
 
 
-def _metrics(session: Session) -> dict:
+def _metrics(session: Session, *, redact: bool) -> dict:
     connections = []
     for connection in session.connections.values():
         dest = connection.destination
@@ -51,7 +52,7 @@ def _metrics(session: Session) -> dict:
             "request_id": exchange.id,
             "metadata": asdict(exchange.metadata) if exchange.metadata else None,
             "method": exchange.method,
-            "url": exchange.url,
+            "url": redact_url(exchange.url) if redact else exchange.url,
             "status": exchange.status,
             "completed": exchange.completed,
             "request": _message_stats(exchange.request),
@@ -68,6 +69,7 @@ def main() -> None:
     parser.add_argument("session", type=Path, help="Binary session file")
     parser.add_argument("--outdir", type=Path, help="Output directory (default: result_<stem>)")
     parser.add_argument("--report-gaps", action="store_true", help="Report any undecoded suffix")
+    parser.add_argument("--redact", action="store_true", help="Limit metrics URLs to origins")
     parser.add_argument("--min-gap-bytes", type=int, default=1, help="Minimum reported suffix size")
     args = parser.parse_args()
     path = args.session
@@ -88,8 +90,11 @@ def main() -> None:
             parser.error("output would overwrite the input session")
         if not path.is_file():
             parser.exit(1, f"{parser.prog}: expected an input file at {path}\n")
-        outdir.mkdir(parents=True, exist_ok=True)
-        with path.open("rb") as source, log_path.open("w", encoding="utf-8") as log:
+        outdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (
+            path.open("rb") as source,
+            open(log_path, "w", encoding="utf-8", opener=private_opener) as log,
+        ):
             try:
                 for frame in iter_frames(source):
                     session.add(frame)
@@ -97,9 +102,10 @@ def main() -> None:
             except DecodeError as error:
                 failure = error
 
-        status_path.write_text(f"{failure}\n" if failure else "", encoding="utf-8")
-        with metrics_path.open("w", encoding="utf-8") as metrics:
-            json.dump(_metrics(session), metrics, indent=2)
+        with open(status_path, "w", encoding="utf-8", opener=private_opener) as status:
+            status.write(f"{failure}\n" if failure else "")
+        with open(metrics_path, "w", encoding="utf-8", opener=private_opener) as metrics:
+            json.dump(_metrics(session, redact=args.redact), metrics, indent=2)
             metrics.write("\n")
 
         if args.report_gaps:
@@ -108,7 +114,8 @@ def main() -> None:
             gap = ""
             if failure and size - end >= args.min_gap_bytes:
                 gap = f"0x{end:08X}-0x{size:08X} ({size - end} bytes)\n"
-            gaps_path.write_text(gap, encoding="utf-8")
+            with open(gaps_path, "w", encoding="utf-8", opener=private_opener) as gaps:
+                gaps.write(gap)
             print(f"Coverage: {end}/{size} bytes")
     except OSError as error:
         parser.exit(1, f"{parser.prog}: {error}\n")

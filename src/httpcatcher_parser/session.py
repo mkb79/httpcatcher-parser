@@ -27,6 +27,15 @@ def _elapsed(start: int | None, end: int | None) -> int | None:
     return end - start
 
 
+def decode_target(value: str) -> str:
+    # Header parsing uses Latin-1 as a reversible mapping of the wire bytes.
+    raw = value.encode("latin-1")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return quote_from_bytes(raw, safe=":/?#[]@!$&'()*+,;=%")
+
+
 def _status_code(line: str) -> int | None:
     version, _, rest = line.partition(" ")
     code = rest.partition(" ")[0]
@@ -173,12 +182,7 @@ class Exchange:
 
     @property
     def target(self) -> str:
-        # Header parsing uses Latin-1 as a reversible mapping of the wire bytes.
-        raw = self.request.start_line.partition(" ")[2].partition(" ")[0].encode("latin-1")
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return quote_from_bytes(raw, safe=":/?#[]@!$&'()*+,;=%")
+        return decode_target(self.request.start_line.partition(" ")[2].partition(" ")[0])
 
     @property
     def url(self) -> str:

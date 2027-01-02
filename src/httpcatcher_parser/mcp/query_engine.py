@@ -1,510 +1,388 @@
-"""Async query engine for searching HTTP requests with flexible filters."""
+"""Validated, parameterized searches shared by CLI and MCP."""
 
-from __future__ import annotations
+import sqlite3
+from typing import Annotated, Literal, Self, get_args
 
-from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .database import Database
+from .database import transaction
+from .errors import ToolError
+from .shapes import canonical_path
 
-
-class MatchMode(Enum):
-    """String matching modes for filters."""
-
-    EXACT = "exact"
-    CONTAINS = "contains"
-    STARTS_WITH = "starts_with"
-    ENDS_WITH = "ends_with"
-    REGEX = "regex"
-
-
-@dataclass
-class TimeRange:
-    """Time range filter."""
-
-    start: int | None = None  # Unix timestamp
-    end: int | None = None  # Unix timestamp
+MAX_INT = 2**63 - 1
+PositiveID = Annotated[int, Field(ge=1, le=MAX_INT)]
+Offset = Annotated[int, Field(ge=0, le=MAX_INT)]
+Term = Annotated[str, Field(min_length=1, max_length=4096, pattern=r"^[^\x00]+$")]
+Status = Annotated[int, Field(ge=100, le=999)]
+KeyType = Literal["header", "cookie"]
+SecretRef = Annotated[
+    str, Field(pattern=r"^(?:[0-9a-f]{32}|secret:[0-9a-f]{32}|\[secret:[0-9a-f]{32}\])$")
+]
 
 
-@dataclass
-class HeaderFilter:
-    """Header filter with key/value matching."""
-
-    key: str | None = None
-    value: str | None = None
-    match_mode: MatchMode = MatchMode.CONTAINS
-    request: bool = True  # True for request headers, False for response
+def reference_id(marker: str) -> str:
+    return marker.strip("[]").removeprefix("secret:")
 
 
-@dataclass
-class CookieFilter:
-    """Cookie filter with key/value matching."""
+Column = Literal[
+    "id",
+    "file_id",
+    "original_request_id",
+    "method",
+    "url",
+    "host",
+    "path",
+    "status_code",
+    "req_timestamp",
+    "resp_timestamp",
+    "duration_ms",
+    "connection_id",
+    "port",
+    "req_content_type",
+    "resp_content_type",
+    "resp_content_category",
+    "req_body_size",
+    "resp_body_size",
+    "req_stored_encoding",
+    "resp_stored_encoding",
+]
+MINIMAL = ("id", "method", "url", "status_code")
+STANDARD = MINIMAL + (
+    "host",
+    "path",
+    "req_content_type",
+    "resp_content_type",
+    "resp_content_category",
+)
+PRESETS = {
+    "minimal": MINIMAL,
+    "standard": STANDARD,
+    "extended": STANDARD + ("req_timestamp", "resp_timestamp", "duration_ms"),
+    "full": get_args(Column),
+}
 
-    key: str | None = None
-    value: str | None = None
-    match_mode: MatchMode = MatchMode.CONTAINS
-    request: bool = True  # True for request cookies, False for response
+
+class Arguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
-@dataclass
-class SearchFilters:
-    """All possible search filters."""
+class PairFilter(Arguments):
+    key: Term | None = Field(
+        None, description="Exact name. Header names ignore case. Cookie names are case-sensitive."
+    )
+    value: Term | None = Field(None, description="Literal substring of the field value.")
+    request: bool = True
 
-    # Basic filters
-    method: str | None = None
-    url: str | None = None
-    url_match_mode: MatchMode = MatchMode.CONTAINS
-    host: str | None = None
-    host_match_mode: MatchMode = MatchMode.CONTAINS
-    path: str | None = None
-    path_match_mode: MatchMode = MatchMode.CONTAINS
+    @model_validator(mode="after")
+    def require_field(self) -> Self:
+        if self.key is None and self.value is None:
+            raise ToolError("Provide a key, a value or both")
+        return self
 
-    # Status code filters
-    status_codes: list[int] | None = None
-    status_min: int | None = None
-    status_max: int | None = None
 
-    # Content-Type filters
-    req_content_type: str | None = None
-    resp_content_type: str | None = None
-    resp_content_category: str | None = None  # json, image, media, etc.
-
-    # Time range
-    time_range: TimeRange | None = None
-
-    # Header/Cookie filters
-    headers: list[HeaderFilter] = field(default_factory=list)
-    cookies: list[CookieFilter] = field(default_factory=list)
-
-    # Body search
-    body_search: str | None = None  # Search indexed previews
+class SearchFilters(Arguments):
+    connection_id: Offset | None = Field(
+        None, description="Connection ID within a capture. Use file_ids to scope it."
+    )
+    has_auth: bool | None = Field(
+        None,
+        description="Observed request authentication signals, not proof of successful authentication.",
+    )
+    has_cookies: bool | None = Field(None, description="Request sent at least one cookie.")
+    has_response: bool | None = Field(None, description="A response status was recorded.")
+    duration_min_ms: Offset | None = None
+    body_size_min: Offset | None = Field(
+        None, description="Minimum stored bytes in either selected direction."
+    )
+    json_path: Term | None = Field(
+        None,
+        description="Presence of a public JSON path, e.g. $.items[*].name. Uses body_in_request and body_in_response.",
+    )
+    secret_ref: SecretRef | None = Field(
+        None, description="A masked reference anywhere in the exchange."
+    )
+    method: Term | None = None
+    url: Term | None = None
+    host: Term | None = None
+    path: Term | None = None
+    status_codes: list[Status] | None = Field(None, min_length=1, max_length=100)
+    status_min: Status | None = None
+    status_max: Status | None = None
+    req_content_type: Term | None = None
+    resp_content_type: Term | None = None
+    resp_content_category: Term | None = None
+    time_start: Offset | None = Field(None, description="Inclusive Unix time in milliseconds.")
+    time_end: Offset | None = Field(None, description="Inclusive Unix time in milliseconds.")
+    headers: list[PairFilter] = Field(default_factory=list, max_length=16)
+    cookies: list[PairFilter] = Field(default_factory=list, max_length=16)
+    body_search: Term | None = Field(
+        None, description="Literal substring in the first 500 masked bytes per direction."
+    )
     body_in_request: bool = True
     body_in_response: bool = True
-
-    # File filter
-    file_ids: list[int] | None = None
-
-    # Pagination
-    limit: int = 100
-    offset: int = 0
-
-    # Sorting
-    sort_by: str = "req_timestamp"  # req_timestamp, resp_timestamp, duration_ms, status_code
+    file_ids: list[PositiveID] | None = Field(None, min_length=1, max_length=500)
+    limit: int = Field(10, ge=1, le=500)
+    offset: Offset = 0
+    sort_by: Literal["req_timestamp", "resp_timestamp", "duration_ms", "status_code"] = (
+        "req_timestamp"
+    )
     sort_desc: bool = True
+    fields: Literal["minimal", "standard", "extended", "full", "custom"] = Field(
+        "minimal",
+        description="Full returns all searchable metadata. Fetch headers and bodies with get_request_details.",
+    )
+    custom_fields: list[Column] | None = Field(None, min_length=1, max_length=len(get_args(Column)))
+    include_total: bool = Field(
+        False, description="Count all matches. Omit for faster pagination using has_more."
+    )
+
+    @model_validator(mode="after")
+    def check_ranges(self) -> Self:
+        for start, end in ((self.time_start, self.time_end), (self.status_min, self.status_max)):
+            if start is not None and end is not None and start > end:
+                raise ToolError("Range minimum exceeds maximum")
+        if self.json_path:
+            canonical_path(self.json_path)
+        if (self.body_search or self.json_path or self.body_size_min is not None) and not (
+            self.body_in_request or self.body_in_response
+        ):
+            raise ToolError("Choose at least one body direction")
+        if (self.fields == "custom") != (self.custom_fields is not None):
+            raise ToolError("Use custom_fields and fields='custom' together")
+        return self
+
+
+class StatsOptions(Arguments):
+    file_id: PositiveID | None = None
+    compact: bool = Field(False, description="Only count matching requests.")
+    top_n: int = Field(10, ge=1, le=100)
+    include_breakdowns: bool = True
+    include_time_range: bool = True
+
+
+def _literal(term: str) -> str:
+    return term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def _contains(term: str) -> str:
+    return f"%{_literal(term)}%"
 
 
 class QueryEngine:
-    """Build and execute search queries (async version)."""
-
-    def __init__(self, db: Database):
-        """Initialize query engine.
-
-        Args:
-            db: Database instance
-        """
+    def __init__(self, db: sqlite3.Connection, *, protected: bool = False):
+        self.protected = protected
+        self.source = "mcp_requests" if protected else "requests"
         self.db = db
 
-    async def search_requests(self, filters: SearchFilters) -> list[dict]:
-        """Search requests with filters.
+    def _build_query(
+        self, filters: SearchFilters, *, count_only: bool = False, extra: int = 0
+    ) -> tuple[str, list]:
+        conditions = []
+        params = []
 
-        Args:
-            filters: Search filters
+        def where(condition, *values):
+            conditions.append(condition)
+            params.extend(values)
 
-        Returns:
-            List of request dicts with core fields
-        """
-        query, params = self._build_query(filters)
+        for column, op, value in (
+            ("connection_id", "=", filters.connection_id),
+            ("duration_ms", ">=", filters.duration_min_ms),
+            ("method", "=", filters.method.upper() if filters.method else None),
+            ("resp_content_category", "=", filters.resp_content_category),
+            ("status_code", ">=", filters.status_min),
+            ("status_code", "<=", filters.status_max),
+            ("req_timestamp", ">=", filters.time_start),
+            ("req_timestamp", "<=", filters.time_end),
+        ):
+            if value is not None:
+                where(f"r.{column} {op} ?", value)
+        for column in ("url", "host", "path", "req_content_type", "resp_content_type"):
+            if term := getattr(filters, column):
+                where(f"r.{column} LIKE ? ESCAPE '!'", _contains(term))
+        for column, values in (
+            ("file_id", filters.file_ids),
+            ("status_code", filters.status_codes),
+        ):
+            if values:
+                where(f"r.{column} IN ({','.join('?' * len(values))})", *values)
 
-        conn = await self.db.connect()
-        cursor = await conn.execute(query, params)
-        results = []
+        if filters.has_response is not None:
+            where("r.status_code IS NOT NULL" if filters.has_response else "r.status_code IS NULL")
+        if filters.has_auth is not None:
+            where("(a.auth <> '') = ?", filters.has_auth)
+        if filters.has_cookies is not None:
+            where("a.has_cookies = ?", filters.has_cookies)
+        if filters.secret_ref:
+            where(
+                "r.id IN (SELECT request_id FROM secret_occurrences WHERE secret_ref=?)",
+                reference_id(filters.secret_ref),
+            )
+        if filters.body_size_min is not None:
+            tests = []
+            if filters.body_in_request:
+                tests.append("r.req_body_size>=?")
+            if filters.body_in_response:
+                tests.append("r.resp_body_size>=?")
+            where("(" + " OR ".join(tests) + ")", *[filters.body_size_min] * len(tests))
+        if filters.json_path:
+            query = """r.id IN (SELECT f.request_id FROM json_fields f
+                        JOIN json_paths p ON f.path_id=p.id WHERE p.path=?"""
+            paths = [canonical_path(filters.json_path)]
+            if not (filters.body_in_request and filters.body_in_response):
+                query += " AND f.side=?"
+                paths.append("request" if filters.body_in_request else "response")
+            where(query + ")", *paths)
 
-        async for row in cursor:
-            results.append(
-                {
-                    "id": row[0],
-                    "file_id": row[1],
-                    "method": row[2],
-                    "url": row[3],
-                    "host": row[4],
-                    "path": row[5],
-                    "status_code": row[6],
-                    "req_timestamp": row[7],
-                    "resp_timestamp": row[8],
-                    "duration_ms": row[9],
-                    "req_content_type": row[10],
-                    "resp_content_type": row[11],
-                    "resp_content_category": row[12],
-                    "req_body_size": row[13],
-                    "resp_body_size": row[14],
-                }
+        for kind, pairs in (("header", filters.headers), ("cookie", filters.cookies)):
+            for pair in pairs:
+                side = "request" if pair.request else "response"
+                parts = []
+                args = []
+                source = f"{side}_{kind}s h"
+                if pair.key:
+                    source += f" JOIN {kind}_keys k ON k.id=h.key_id"
+                    if kind == "header":
+                        parts.append(
+                            "lower(k.public_name)=?" if self.protected else "k.name_lower=?"
+                        )
+                        args.append(pair.key.lower())
+                    else:
+                        parts.append("k.public_name=?" if self.protected else "k.name=?")
+                        args.append(pair.key)
+                if pair.value:
+                    column = "h.masked_value" if self.protected else "h.value"
+                    parts.append(f"{column} LIKE ? ESCAPE '!'")
+                    args.append(_contains(pair.value))
+                predicate = " AND ".join(parts)
+                if count_only:
+                    where(f"r.id IN (SELECT h.request_id FROM {source} WHERE {predicate})", *args)
+                else:
+                    where(
+                        f"EXISTS (SELECT 1 FROM {source} WHERE h.request_id=r.id AND {predicate})",
+                        *args,
+                    )
+
+        if filters.body_search:
+            preview_table = "mcp_previews" if self.protected else "request_previews"
+            previews = []
+            if filters.body_in_request:
+                previews.append("req_body_preview LIKE ? ESCAPE '!'")
+            if filters.body_in_response:
+                previews.append("resp_body_preview LIKE ? ESCAPE '!'")
+            where(
+                f"r.id IN (SELECT request_id FROM {preview_table} WHERE "
+                + " OR ".join(previews)
+                + ")",
+                *[_contains(filters.body_search)] * len(previews),
             )
 
-        return results
-
-    async def count_requests(self, filters: SearchFilters) -> int:
-        """Count requests matching filters.
-
-        Args:
-            filters: Search filters
-
-        Returns:
-            Total count of matching requests
-        """
-        # Build count query (similar to search but with COUNT)
-        query, params = self._build_query(filters, count_only=True)
-        conn = await self.db.connect()
-        cursor = await conn.execute(query, params)
-        row = await cursor.fetchone()
-        assert row is not None  # An aggregate without GROUP BY always yields a row.
-        return row[0]
-
-    def _build_query(self, filters: SearchFilters, count_only: bool = False) -> tuple[str, list]:
-        """Build SQL query from filters.
-
-        Args:
-            filters: Search filters
-            count_only: If True, return COUNT(*) query
-
-        Returns:
-            Tuple of (query_string, params)
-        """
-        params: list[Any] = []
-        where_clauses: list[str] = []
-        joins: list[str] = []
-
-        # Basic filters
-        if filters.method:
-            where_clauses.append("r.method = ?")
-            params.append(filters.method)
-
-        if filters.url:
-            where_clauses.append(self._match_clause("r.url", filters.url_match_mode))
-            params.append(self._match_param(filters.url, filters.url_match_mode))
-
-        if filters.host:
-            where_clauses.append(self._match_clause("r.host", filters.host_match_mode))
-            params.append(self._match_param(filters.host, filters.host_match_mode))
-
-        if filters.path:
-            where_clauses.append(self._match_clause("r.path", filters.path_match_mode))
-            params.append(self._match_param(filters.path, filters.path_match_mode))
-
-        # Status code filters
-        if filters.status_codes:
-            placeholders = ",".join(["?"] * len(filters.status_codes))
-            where_clauses.append(f"r.status_code IN ({placeholders})")
-            params.extend(filters.status_codes)
-
-        if filters.status_min is not None:
-            where_clauses.append("r.status_code >= ?")
-            params.append(filters.status_min)
-
-        if filters.status_max is not None:
-            where_clauses.append("r.status_code <= ?")
-            params.append(filters.status_max)
-
-        # Content-Type filters
-        if filters.req_content_type:
-            where_clauses.append("r.req_content_type LIKE ?")
-            params.append(f"%{filters.req_content_type}%")
-
-        if filters.resp_content_type:
-            where_clauses.append("r.resp_content_type LIKE ?")
-            params.append(f"%{filters.resp_content_type}%")
-
-        if filters.resp_content_category:
-            where_clauses.append("r.resp_content_category = ?")
-            params.append(filters.resp_content_category)
-
-        # Time range filters
-        if filters.time_range:
-            if filters.time_range.start is not None:
-                where_clauses.append("r.req_timestamp >= ?")
-                params.append(filters.time_range.start)
-            if filters.time_range.end is not None:
-                where_clauses.append("r.req_timestamp <= ?")
-                params.append(filters.time_range.end)
-
-        # File filters
-        if filters.file_ids:
-            placeholders = ",".join(["?"] * len(filters.file_ids))
-            where_clauses.append(f"r.file_id IN ({placeholders})")
-            params.extend(filters.file_ids)
-
-        # Header filters
-        for i, hf in enumerate(filters.headers):
-            self._add_header_filter(hf, i, where_clauses, params, joins)
-
-        # Cookie filters
-        for i, cf in enumerate(filters.cookies):
-            self._add_cookie_filter(cf, i, where_clauses, params, joins)
-
-        # Body preview search
-        if filters.body_search:
-            self._add_body_search(filters, where_clauses, params, joins)
-
-        # Build final query
-        if count_only:
-            select_clause = "SELECT COUNT(DISTINCT r.id)"
-        else:
-            select_clause = """
-            SELECT DISTINCT
-                r.id, r.file_id, r.method, r.url, r.host, r.path, r.status_code,
-                r.req_timestamp, r.resp_timestamp, r.duration_ms,
-                r.req_content_type, r.resp_content_type, r.resp_content_category,
-                r.req_body_size, r.resp_body_size
-            """
-
-        query_parts = [select_clause, "FROM requests r"]
-
-        # Add joins
-        query_parts.extend(joins)
-
-        # Add WHERE clause
-        if where_clauses:
-            query_parts.append("WHERE " + " AND ".join(where_clauses))
-
-        # Add sorting and pagination (not for count queries)
+        fields = filters.custom_fields or PRESETS[filters.fields]
+        select = (
+            "COUNT(*)" if count_only else ", ".join(f"r.{key}" for key in dict.fromkeys(fields))
+        )
+        sql = f"SELECT {select} FROM {self.source} r"
+        if filters.has_auth is not None or filters.has_cookies is not None:
+            sql += " JOIN request_analysis a ON a.request_id=r.id"
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
         if not count_only:
-            # Sorting
-            if filters.sort_by not in {
-                "req_timestamp",
-                "resp_timestamp",
-                "duration_ms",
-                "status_code",
-            }:
-                raise ValueError("Invalid sort column")
-            sort_column = f"r.{filters.sort_by}"
-            sort_order = "DESC" if filters.sort_desc else "ASC"
-            query_parts.append(f"ORDER BY {sort_column} {sort_order}")
+            direction = "DESC" if filters.sort_desc else "ASC"
+            sql += f" ORDER BY r.{filters.sort_by} {direction}, r.id {direction} LIMIT ? OFFSET ?"
+            params.extend((filters.limit + extra, filters.offset))
+        return sql, params
 
-            # Pagination
-            query_parts.append("LIMIT ? OFFSET ?")
-            params.extend((filters.limit, filters.offset))
+    def search_requests(self, filters: SearchFilters, *, extra: int = 0) -> list[dict]:
+        return [dict(row) for row in self.db.execute(*self._build_query(filters, extra=extra))]
 
-        return " ".join(query_parts), params
+    def count_requests(self, filters: SearchFilters) -> int:
+        return self.db.execute(*self._build_query(filters, count_only=True)).fetchone()[0]
 
-    def _match_clause(self, column: str, mode: MatchMode) -> str:
-        """Generate SQL match clause."""
-        if mode == MatchMode.EXACT:
-            return f"{column} = ?"
-        elif mode == MatchMode.CONTAINS:
-            return f"{column} LIKE ?"
-        elif mode == MatchMode.STARTS_WITH:
-            return f"{column} LIKE ?"
-        elif mode == MatchMode.ENDS_WITH:
-            return f"{column} LIKE ?"
-        elif mode == MatchMode.REGEX:
-            return f"{column} REGEXP ?"
-        else:
-            return f"{column} LIKE ?"
+    def page(self, filters: SearchFilters) -> dict:
+        with transaction(self.db):
+            rows = self.search_requests(filters, extra=1)
+            more = len(rows) > filters.limit
+            if more:
+                rows.pop()
+            page = dict(
+                results=rows,
+                count=len(rows),
+                limit=filters.limit,
+                offset=filters.offset,
+                has_more=more,
+                next_offset=filters.offset + len(rows) if more else None,
+            )
+            if filters.include_total:
+                page["total"] = self.count_requests(filters)
+            return page
 
-    def _match_param(self, value: str, mode: MatchMode) -> str:
-        """Generate parameter value for match mode."""
-        if mode == MatchMode.EXACT:
-            return value
-        elif mode == MatchMode.CONTAINS:
-            return f"%{value}%"
-        elif mode == MatchMode.STARTS_WITH:
-            return f"{value}%"
-        elif mode == MatchMode.ENDS_WITH:
-            return f"%{value}"
-        elif mode == MatchMode.REGEX:
-            return value
-        else:
-            return f"%{value}%"
+    def get_stats(self, options: StatsOptions) -> dict:
+        where = " WHERE file_id=?" if options.file_id is not None else ""
+        args = (options.file_id,) if options.file_id is not None else ()
+        source = f" FROM {self.source}" + where
+        if options.compact:
+            return {
+                "total_requests": self.db.execute(
+                    "SELECT COUNT(*) FROM requests" + where, args
+                ).fetchone()[0]
+            }
+        with transaction(self.db):
+            times = ",MIN(req_timestamp), MAX(req_timestamp)" if options.include_time_range else ""
+            row = self.db.execute(
+                """SELECT count(*), avg(duration_ms),min(duration_ms),max(duration_ms),
+                sum(req_body_size),sum(resp_body_size),avg(req_body_size),avg(resp_body_size)"""
+                + times
+                + source,
+                args,
+            ).fetchone()
+            result = dict(
+                total_requests=row[0],
+                duration=dict(avg_ms=row[1], min_ms=row[2], max_ms=row[3]),
+                body_sizes=dict(
+                    total_req_bytes=row[4] or 0,
+                    total_resp_bytes=row[5] or 0,
+                    avg_req_bytes=row[6] or 0,
+                    avg_resp_bytes=row[7] or 0,
+                ),
+            )
+            if options.include_time_range:
+                result["time_range"] = dict(start=row[8], end=row[9])
+            groups = {"top_hosts": "host"}
+            if options.include_breakdowns:
+                groups.update(
+                    by_method="method",
+                    by_status="status_code",
+                    by_content_category="resp_content_category",
+                )
+            for key, column in groups.items():
+                sql = f"SELECT {column}, COUNT(*) AS n{source} GROUP BY {column} ORDER BY n DESC, {column}"
+                if key == "top_hosts":
+                    cursor = self.db.execute(sql + " LIMIT ?", (*args, options.top_n))
+                else:
+                    cursor = self.db.execute(sql, args)
+                result[key] = {
+                    str(name) if name is not None else "(unknown)": n for name, n in cursor
+                }
+            return result
 
-    def _add_header_filter(
-        self,
-        hf: HeaderFilter,
-        index: int,
-        where_clauses: list[str],
-        params: list,
-        joins: list[str],
-    ):
-        """Add header filter to query."""
-        table = "request_headers" if hf.request else "response_headers"
-        alias = f"h{index}"
-
-        # Join with header table
-        joins.append(f"INNER JOIN {table} {alias} ON {alias}.request_id = r.id")
-
-        # Key filter (using normalized key_id)
-        if hf.key:
-            # Join with header_keys for key lookup
-            key_alias = f"hk{index}"
-            joins.append(f"INNER JOIN header_keys {key_alias} ON {key_alias}.id = {alias}.key_id")
-            where_clauses.append(f"{key_alias}.name_lower LIKE ?")
-            params.append(f"%{hf.key.lower()}%")
-
-        # Value filter
-        if hf.value:
-            where_clauses.append(self._match_clause(f"{alias}.value", hf.match_mode))
-            params.append(self._match_param(hf.value, hf.match_mode))
-
-    def _add_cookie_filter(
-        self,
-        cf: CookieFilter,
-        index: int,
-        where_clauses: list[str],
-        params: list,
-        joins: list[str],
-    ):
-        """Add cookie filter to query."""
-        table = "request_cookies" if cf.request else "response_cookies"
-        alias = f"c{index}"
-
-        # Join with cookie table
-        joins.append(f"INNER JOIN {table} {alias} ON {alias}.request_id = r.id")
-
-        # Key filter (using normalized key_id)
-        if cf.key:
-            # Join with cookie_keys for key lookup
-            key_alias = f"ck{index}"
-            joins.append(f"INNER JOIN cookie_keys {key_alias} ON {key_alias}.id = {alias}.key_id")
-            where_clauses.append(f"{key_alias}.name_lower LIKE ?")
-            params.append(f"%{cf.key.lower()}%")
-
-        # Value filter
-        if cf.value:
-            where_clauses.append(self._match_clause(f"{alias}.value", cf.match_mode))
-            params.append(self._match_param(cf.value, cf.match_mode))
-
-    def _add_body_search(
-        self,
-        filters: SearchFilters,
-        where_clauses: list[str],
-        params: list,
-        joins: list[str],
-    ):
-        """Search the indexed previews in the selected directions."""
-        body_conditions = []
-
-        if filters.body_in_request:
-            body_conditions.append("r.req_body_preview LIKE ?")
-            params.append(f"%{filters.body_search}%")
-
-        if filters.body_in_response:
-            body_conditions.append("r.resp_body_preview LIKE ?")
-            params.append(f"%{filters.body_search}%")
-
-        if body_conditions:
-            where_clauses.append(f"({' OR '.join(body_conditions)})")
-
-    async def get_stats(self, file_id: int | None = None) -> dict:
-        """Get database statistics.
-
-        Args:
-            file_id: Optional file ID to filter stats
-
-        Returns:
-            Dict with statistics
-        """
-        conn = await self.db.connect()
-        where = "WHERE r.file_id = ?" if file_id else ""
-        params = [file_id] if file_id else []
-
-        stats = {}
-
-        cursor = await conn.execute(
+    def get_available_keys(
+        self, key_type: KeyType = "header", *, prefix: str = "", limit: int = 500, offset: int = 0
+    ) -> list[dict]:
+        if key_type not in ("header", "cookie"):
+            raise ToolError("Expected header or cookie")
+        name = "public_name" if self.protected else "name"
+        lower = "lower(public_name)" if self.protected else "name_lower"
+        rows = self.db.execute(
             f"""
-            SELECT COUNT(*), MIN(req_timestamp), MAX(req_timestamp),
-                   AVG(duration_ms), MIN(duration_ms), MAX(duration_ms),
-                   SUM(req_body_size), SUM(resp_body_size),
-                   AVG(req_body_size), AVG(resp_body_size)
-            FROM requests r {where}
-            """,
-            params,
+            WITH counts AS MATERIALIZED (
+                SELECT {name} AS display_name,
+                    (SELECT COUNT(*) FROM request_{key_type}s WHERE key_id=k.id) +
+                    (SELECT COUNT(*) FROM response_{key_type}s WHERE key_id=k.id) AS n
+                FROM {key_type}_keys k WHERE {lower} LIKE ? ESCAPE '!'
+            )
+            SELECT display_name AS name, SUM(n) AS usage_count
+            FROM counts WHERE n>0 GROUP BY display_name
+            ORDER BY usage_count DESC,display_name LIMIT ? OFFSET ?
+        """,
+            (_literal(prefix.lower()) + "%", limit, offset),
         )
-        row = await cursor.fetchone()
-        assert row is not None  # An aggregate without GROUP BY always yields a row.
-        stats["total_requests"] = row[0]
-        stats["time_range"] = {"start": row[1], "end": row[2]}
-        stats["duration"] = {"avg_ms": row[3], "min_ms": row[4], "max_ms": row[5]}
-        stats["body_sizes"] = {
-            "total_req_bytes": row[6] or 0,
-            "total_resp_bytes": row[7] or 0,
-            "avg_req_bytes": row[8] or 0,
-            "avg_resp_bytes": row[9] or 0,
-        }
-
-        # Requests by method
-        cursor = await conn.execute(
-            f"""
-            SELECT method, COUNT(*) as count
-            FROM requests r {where}
-            GROUP BY method
-            ORDER BY count DESC
-            """,
-            params,
-        )
-        stats["by_method"] = {row[0]: row[1] async for row in cursor}
-
-        # Requests by status code
-        cursor = await conn.execute(
-            f"""
-            SELECT status_code, COUNT(*) as count
-            FROM requests r {where}
-            GROUP BY status_code
-            ORDER BY count DESC
-            LIMIT 20
-            """,
-            params,
-        )
-        stats["by_status"] = {row[0]: row[1] async for row in cursor}
-
-        # Requests by content category
-        cursor = await conn.execute(
-            f"""
-            SELECT resp_content_category, COUNT(*) as count
-            FROM requests r {where}
-            GROUP BY resp_content_category
-            ORDER BY count DESC
-            """,
-            params,
-        )
-        stats["by_content_category"] = {row[0]: row[1] async for row in cursor}
-
-        # Top hosts
-        cursor = await conn.execute(
-            f"""
-            SELECT host, COUNT(*) as count
-            FROM requests r {where}
-            GROUP BY host
-            ORDER BY count DESC
-            LIMIT 10
-            """,
-            params,
-        )
-        stats["top_hosts"] = {row[0]: row[1] async for row in cursor}
-
-        return stats
-
-    async def _keys(self, key_type: str, prefix: str = "", limit: int = -1) -> list[dict]:
-        """Count occurrences in the current index, excluding keys from removed requests."""
-        if key_type not in {"header", "cookie"}:
-            raise ValueError("Expected header or cookie")
-        conn = await self.db.connect()
-        cursor = await conn.execute(
-            f"""
-            SELECT name,
-                (SELECT COUNT(*) FROM request_{key_type}s WHERE key_id = k.id) +
-                (SELECT COUNT(*) FROM response_{key_type}s WHERE key_id = k.id) AS occurrences
-            FROM {key_type}_keys k
-            WHERE name_lower LIKE ? AND occurrences > 0
-            ORDER BY occurrences DESC, name
-            LIMIT ?
-            """,
-            (f"{prefix.lower()}%", limit),
-        )
-        return [{"name": row[0], "usage_count": row[1]} async for row in cursor]
-
-    async def get_available_keys(self, key_type: str = "header") -> list[dict]:
-        return await self._keys(key_type)
-
-    async def autocomplete_key(
-        self, prefix: str, key_type: str = "header", limit: int = 20
-    ) -> list[str]:
-        return [row["name"] for row in await self._keys(key_type, prefix, limit)]
+        return [dict(row) for row in rows]

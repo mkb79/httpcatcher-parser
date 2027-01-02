@@ -1,184 +1,116 @@
-"""Async request detail fetcher with lazy body loading."""
+"""Read request metadata, ordered fields and bounded body slices in a single snapshot."""
 
-from __future__ import annotations
+import base64
+import sqlite3
+from enum import StrEnum
 
-import json
-from enum import Enum
-
-from .database import Database
+from .body_store import read_body
+from .database import transaction
 
 
-class DetailLevel(Enum):
-    """Level of detail to fetch."""
+class DetailLevel(StrEnum):
+    FULL = "full"
+    HEADERS_ONLY = "headers_only"
+    REQUEST_ONLY = "request_only"
+    RESPONSE_ONLY = "response_only"
+    METADATA = "metadata"
 
-    FULL = "full"  # All data including headers, cookies, bodies
-    HEADERS_ONLY = "headers_only"  # Request/response lines and headers
-    REQUEST_ONLY = "request_only"  # Only request data
-    RESPONSE_ONLY = "response_only"  # Only response data
-    METADATA = "metadata"  # Only method, URL, status, timestamps
+
+def encode_body(data: bytes, stored_encoding: str | None) -> dict[str, str]:
+    """Preserve the exact bytes for binary, encoded or split UTF-8 data."""
+    if not stored_encoding:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+        else:
+            if all(ch.isprintable() or ch in "\r\n\t" for ch in text):
+                return {"encoding": "utf-8", "data": text}
+    return {"encoding": "base64", "data": base64.b64encode(data).decode("ascii")}
 
 
 class DetailFetcher:
-    """Fetch request details with lazy body loading (async version)."""
-
-    def __init__(self, db: Database):
-        """Initialize detail fetcher.
-
-        Args:
-            db: Database instance
-        """
+    def __init__(self, db: sqlite3.Connection, *, protected: bool = False):
+        self.protected = protected
         self.db = db
 
-    async def get_request_details(
+    def fields(self, request_id: int, side: str, kind: str) -> list[dict]:
+        attributes = side == "response" and kind == "cookie"
+        extra = ",v.domain,v.path,v.expires,v.http_only,v.secure,v.same_site" if attributes else ""
+        columns = "k.name,v.value"
+        if self.protected:
+            columns = "k.public_name AS name,v.masked_value AS value"
+            extra = ",v.http_only,v.secure" if attributes else ""
+        rows = self.db.execute(
+            f"""SELECT {columns}{extra} FROM {side}_{kind}s v
+            JOIN {kind}_keys k ON v.key_id=k.id
+            WHERE v.request_id=? ORDER BY v.position""",
+            (request_id,),
+        )
+        result = [dict(row) for row in rows]
+        if attributes:
+            for cookie in result:
+                cookie["http_only"] = bool(cookie["http_only"])
+                cookie["secure"] = bool(cookie["secure"])
+        return result
+
+    def get_request_details(
         self,
         request_id: int,
         detail_level: DetailLevel = DetailLevel.FULL,
         *,
         body_limit: int | None = None,
+        body_offset: int = 0,
+        include_preview: bool = True,
+        include_headers: bool = True,
+        include_cookies: bool = True,
     ) -> dict | None:
-        """Get request details with optional body loading.
-
-        Args:
-            request_id: Request ID
-            detail_level: Level of detail to fetch
-            body_limit: Maximum bytes per BLOB. Zero selects only the preview.
-
-        Returns:
-            Dict with request details or None if not found
-        """
-        if body_limit is not None and body_limit < 0:
-            raise ValueError("Body limit must be nonnegative")
-        columns = [
-            "id",
-            "file_id",
-            "original_request_id",
-            "method",
-            "url",
-            "host",
-            "path",
-            "status_code",
-            "req_timestamp",
-            "resp_timestamp",
-            "duration_ms",
-            "req_body_size",
-            "resp_body_size",
-        ]
-        if detail_level != DetailLevel.METADATA:
-            columns.extend(
-                [
-                    "connection_id",
-                    "port",
-                    "req_content_type",
-                    "resp_content_type",
-                    "resp_content_category",
-                ]
-            )
-        sides = {}
-        if detail_level not in (DetailLevel.METADATA, DetailLevel.RESPONSE_ONLY):
-            sides["request"] = "req"
-        if detail_level not in (DetailLevel.METADATA, DetailLevel.REQUEST_ONLY):
-            sides["response"] = "resp"
-
-        selected = columns.copy()
-        params = []
-        for prefix in sides.values():
-            selected.extend([f"{prefix}_headers_json", f"{prefix}_cookies_json"])
-            if detail_level != DetailLevel.HEADERS_ONLY:
-                selected.append(f"{prefix}_body_preview")
-                blob = f"{prefix}_body_blob"
-                if body_limit is None:
-                    selected.append(blob)
-                elif body_limit > 0:
-                    selected.append(f"substr({blob}, 1, ?) AS {blob}")
-                    params.append(body_limit)
-
-        conn = await self.db.connect()
-        cursor = await conn.execute(
-            f"SELECT {', '.join(selected)} FROM requests WHERE id = ?", (*params, request_id)
-        )
-        row = await cursor.fetchone()
-        if row is None:
-            return None
-
-        details = {column: row[column] for column in columns}
-        for name, prefix in sides.items():
-            side = {
-                "headers": json.loads(row[f"{prefix}_headers_json"]),
-                "cookies": json.loads(row[f"{prefix}_cookies_json"]),
-                "body_size": row[f"{prefix}_body_size"],
-            }
-            if detail_level != DetailLevel.HEADERS_ONLY:
-                side["body_preview"] = row[f"{prefix}_body_preview"]
-                if body_limit != 0 and (body := row[f"{prefix}_body_blob"]) is not None:
-                    side["body"] = body
-            details[name] = side
-        return details
-
-    async def get_request_body(
-        self, request_id: int, request: bool = True, encoding: str | None = "utf-8"
-    ) -> str | bytes | None:
-        """Read a reconstructed body. Pass encoding=None for the stored bytes."""
-        column = "req_body_blob" if request else "resp_body_blob"
-        conn = await self.db.connect()
-        cursor = await conn.execute(f"SELECT {column} FROM requests WHERE id = ?", (request_id,))
-        row = await cursor.fetchone()
-        if row is None or row[0] is None:
-            return None
-        return row[0].decode(encoding, errors="replace") if encoding else row[0]
-
-    @staticmethod
-    def format_headers(headers: list[dict]) -> str:
-        """Format headers for display.
-
-        Args:
-            headers: List of header dicts with 'name' and 'value'
-
-        Returns:
-            Formatted string
-        """
-        if not headers:
-            return "(no headers)"
-
-        lines = []
-        for h in headers:
-            name = h.get("name", "Unknown")
-            value = h.get("value", "")
-            lines.append(f"  {name}: {value}")
-
-        return "\n".join(lines)
-
-    @staticmethod
-    def format_cookies(cookies: list[dict]) -> str:
-        """Format cookies for display.
-
-        Args:
-            cookies: List of cookie dicts
-
-        Returns:
-            Formatted string
-        """
-        if not cookies:
-            return "(no cookies)"
-
-        lines = []
-        for c in cookies:
-            name = c.get("name", "Unknown")
-            value = c.get("value", "")
-            # Truncate long values
-            if len(value) > 50:
-                value = value[:47] + "..."
-            lines.append(f"  {name} = {value}")
-
-            # Show attributes for response cookies
-            if "domain" in c and c["domain"]:
-                lines.append(f"    Domain: {c['domain']}")
-            if "path" in c and c["path"]:
-                lines.append(f"    Path: {c['path']}")
-            if c.get("http_only"):
-                lines.append("    HttpOnly")
-            if c.get("secure"):
-                lines.append("    Secure")
-            if c.get("same_site"):
-                lines.append(f"    SameSite: {c['same_site']}")
-
-        return "\n".join(lines)
+        if body_offset < 0 or (body_limit is not None and body_limit < 0):
+            raise ValueError("Body offset and limit must be nonnegative")
+        with transaction(self.db):
+            metadata = "mcp_requests" if self.protected else "requests"
+            previews = "mcp_previews" if self.protected else "request_previews"
+            row = self.db.execute(f"SELECT * FROM {metadata} WHERE id=?", (request_id,)).fetchone()
+            if row is None:
+                return None
+            result = dict(row)
+            if detail_level == DetailLevel.METADATA:
+                return result
+            preview = None
+            if include_preview and detail_level != DetailLevel.HEADERS_ONLY:
+                preview = self.db.execute(
+                    f"SELECT * FROM {previews} WHERE request_id=?", (request_id,)
+                ).fetchone()
+            for name, prefix, skip in (
+                ("request", "req", DetailLevel.RESPONSE_ONLY),
+                ("response", "resp", DetailLevel.REQUEST_ONLY),
+            ):
+                if detail_level == skip:
+                    continue
+                size = row[f"{prefix}_body_size"]
+                side = {"body_size": size}
+                result[name] = side
+                if include_headers:
+                    side["headers"] = self.fields(request_id, name, "header")
+                if include_cookies:
+                    side["cookies"] = self.fields(request_id, name, "cookie")
+                if detail_level == DetailLevel.HEADERS_ONLY:
+                    continue
+                if preview:
+                    side["body_preview"] = preview[f"{prefix}_body_preview"]
+                if not size or body_limit == 0:
+                    continue
+                if self.protected:
+                    # Offsets address the protected representation, never the captured bytes.
+                    with self.db.blobopen(
+                        "mcp_bodies", f"{prefix}_body", request_id, readonly=True
+                    ) as blob:
+                        side["display_size"] = len(blob)
+                        if body_offset < len(blob):
+                            blob.seek(body_offset)
+                            side["body"] = blob.read(-1 if body_limit is None else body_limit)
+                elif body_offset < size:
+                    side["body"] = read_body(
+                        self.db, request_id, prefix, size, body_offset, body_limit
+                    )
+            return result

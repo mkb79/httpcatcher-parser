@@ -1,1194 +1,313 @@
-"""Management CLI implementation for httpcatcher MCP server."""
+"""Management commands for the shared SQLite index."""
 
-from __future__ import annotations
-
-import asyncio
+import argparse
 import json
-import shutil
-import sys
-from datetime import datetime
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Lock
 
-from .database import Database
+from pydantic import ValidationError
+from tqdm import tqdm
+
+from ..privacy import REDACTED, redact_fields, redact_url
+from .database import database_stats, open_database, transaction
+from .detail_fetcher import DetailFetcher, DetailLevel, encode_body
+from .file_tracker import FileTracker, compute_file_hash
+from .imports import import_file, rebuild, remove_managed_file
+from .indexer import Indexer
+from .query_engine import PairFilter, QueryEngine, SearchFilters, StatsOptions
+from .tools import ServerOptions
 
 DEFAULT_DATA_DIR = Path.home() / ".http_catcher"
-DEFAULT_SESSIONS_DIR = DEFAULT_DATA_DIR / "sessions"
-DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "index.db"
-DEFAULT_CONFIG_PATH = DEFAULT_DATA_DIR / "config.json"
 
 
-def _display_time(milliseconds: int) -> str:
-    try:
-        return str(datetime.fromtimestamp(milliseconds / 1000))
-    except (OverflowError, OSError, ValueError):
-        return f"{milliseconds} ms"
+def _print(data) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
-class Manager:
-    """Manager for httpcatcher MCP server."""
+def _batch(db_path: Path, paths: list[Path], sessions: Path, args: argparse.Namespace) -> None:
+    reindex = args.files_command == "reindex"
+    # Allow parsing and copies to overlap without starting SQLite's busy
+    # timeout while a sibling worker still owns the single writer slot.
+    writer = Lock()
 
-    def __init__(self, data_dir: Path | None = None):
-        """Initialize manager.
-
-        Args:
-            data_dir: Base directory for data storage. Defaults to ~/.http_catcher
-        """
-        self.data_dir = (data_dir or DEFAULT_DATA_DIR).absolute()
-        self.sessions_dir = self.data_dir / "sessions"
-        self.db_path = self.data_dir / "index.db"
-        self.config_path = self.data_dir / "config.json"
-
-        # Lazy initialization
-        self._db: Database | None = None
-        self._config: dict | None = None
-
-    @property
-    def db(self) -> Database:
-        """Get database instance."""
-        if self._db is None:
-            self._db = Database(self.db_path)
-        return self._db
-
-    @property
-    def config(self) -> dict:
-        """Get configuration."""
-        if self._config is None:
-            self._config = self._load_config()
-        return self._config
-
-    def _load_config(self) -> dict:
-        """Load configuration from file."""
-        if self.config_path.exists():
-            with open(self.config_path) as f:
-                return json.load(f)
-        return self._default_config()
-
-    def _default_config(self) -> dict:
-        """Get default configuration."""
-        return {
-            "data_dir": str(self.data_dir),
-            "db_path": str(self.db_path),
-            "sessions_dir": str(self.sessions_dir),
-            "auto_index": True,
-            "max_file_size_mb": 500,
-            "log_level": "info",
-            "server": {"port": None, "host": None},
-            "indexing": {"batch_size": 1000, "parallel_workers": 4},
-            "query": {"default_limit": 100, "max_limit": 10000},
-        }
-
-    def _save_config(self) -> None:
-        """Save configuration to file."""
-        with open(self.config_path, "w") as f:
-            json.dump(self.config, f, indent=2)
-
-    # ====== INIT Command ======
-    def cmd_server(self, args) -> None:
-        """Start MCP server."""
-        from .server import main as server_main
-
-        # Check database exists
-        if not self.db_path.exists():
-            print(f"Error: Database not found: {self.db_path}")
-            print("Run 'hc-mcp init' first")
-            sys.exit(1)
-
-        # Set log level
-        log_level = getattr(args, "log_level", "info")
-
-        # Override data dir if db-path provided
-        data_dir = self.data_dir
-        if hasattr(args, "db_path") and args.db_path:
-            data_dir = args.db_path.parent
-
-        # Start server
-        server_main(data_dir, log_level)
-
-    def cmd_init(self, args) -> None:
-        """Initialize directory structure and database."""
-        print(f"Initializing httpcatcher MCP in: {self.data_dir}")
-
-        # Create directories
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        print(f"✓ Created directory: {self.data_dir}")
-
-        self.sessions_dir.mkdir(exist_ok=True)
-        print(f"✓ Created subdirectory: {self.sessions_dir}")
-
-        # Create logs directory
-        logs_dir = self.data_dir / "logs"
-        logs_dir.mkdir(exist_ok=True)
-        print(f"✓ Created subdirectory: {logs_dir}")
-
-        # Initialize database
-        async def init_db():
-            async with Database(self.db_path) as db:
-                await db.initialize()
-
-        asyncio.run(init_db())
-        print(f"✓ Initialized database: {self.db_path}")
-
-        # Create default config
-        self._config = self._default_config()
-        self._save_config()
-        print(f"✓ Created config: {self.config_path}")
-
-        print("\nSetup complete! You can now:")
-        print("  - Add session files: hc-mcp files add <path>")
-        print("  - Start server: hc-mcp server")
-
-    # ====== DB Commands ======
-    def cmd_db_status(self, args) -> None:
-        """Show database status."""
-        if not self.db_path.exists():
-            print(f"Error: Database not found: {self.db_path}")
-            print("Run 'hc-mcp init' first")
-            sys.exit(1)
-
-        async def get_stats():
-            from .database_backup import Database as SyncDatabase
-
-            with SyncDatabase(self.db_path) as db:
-                return db.get_stats()
-
-        stats = asyncio.run(get_stats())
-        size_mb = self.db_path.stat().st_size / (1024 * 1024)
-
-        print(f"Database: {self.db_path}")
-        print("Status: OK")
-        print(f"Size: {size_mb:.1f} MB")
-        print(f"Total requests: {stats['total_requests']:,}")
-        print(f"Total files: {stats['total_files']:,}")
-        print(f"Total header keys: {stats['total_header_keys']:,}")
-        print(f"Total cookie keys: {stats['total_cookie_keys']:,}")
-
-    def cmd_db_vacuum(self, args) -> None:
-        """Optimize database."""
-        if not self.db_path.exists():
-            print(f"Error: Database not found: {self.db_path}")
-            sys.exit(1)
-
-        size_before = self.db_path.stat().st_size
-
-        print("Running VACUUM...")
-
-        async def vacuum():
-            async with Database(self.db_path) as db:
-                await db.vacuum()
-                await db.analyze()
-
-        asyncio.run(vacuum())
-
-        size_after = self.db_path.stat().st_size
-        saved = size_before - size_after
-        saved_pct = (saved / size_before * 100) if size_before > 0 else 0
-
-        print("✓ Database optimized")
-        print(f"  Before: {size_before / (1024 * 1024):.1f} MB")
-        print(f"  After: {size_after / (1024 * 1024):.1f} MB")
-        print(f"  Saved: {saved / (1024 * 1024):.1f} MB ({saved_pct:.1f}%)")
-
-    def cmd_db_stats(self, args) -> None:
-        """Show detailed database statistics."""
-        if not self.db_path.exists():
-            print(f"Error: Database not found: {self.db_path}")
-            sys.exit(1)
-
-        async def get_stats():
-            from .database_backup import Database as SyncDatabase
-
-            with SyncDatabase(self.db_path) as db:
-                return db.get_stats()
-
-        stats = asyncio.run(get_stats())
-
-        print("┌─────────────────────┬────────┐")
-        print("│ Metric              │ Value  │")
-        print("├─────────────────────┼────────┤")
-        print(f"│ Total Requests      │ {stats['total_requests']:,} │")
-        print(f"│ Total Files         │ {stats['total_files']:,} │")
-        print(f"│ Total Header Keys   │ {stats['total_header_keys']:,} │")
-        print(f"│ Total Cookie Keys   │ {stats['total_cookie_keys']:,} │")
-        print("└─────────────────────┴────────┘")
-
-        # TODO: Add more detailed statistics (top hosts, status codes, etc.)
-
-    def cmd_db_reset(self, args) -> None:
-        """Reset database (delete all data)."""
-        if not self.db_path.exists():
-            print(f"Error: Database not found: {self.db_path}")
-            sys.exit(1)
-
-        if not args.confirm:
-            print("⚠️  WARNING: This will delete all indexed data!")
-            print(f"Session files in {self.sessions_dir} will NOT be deleted.")
-            print()
-            response = input("Continue? [y/N]: ")
-            if response.lower() != "y":
-                print("Cancelled.")
-                return
-
-        async def reset():
-            async with Database(self.db_path) as db:
-                await db.reset()
-
-        asyncio.run(reset())
-        print("✓ Database reset complete")
-
-    def cmd_db_migrate(self, args) -> None:
-        """Run schema migrations."""
-        # TODO: Implement migration system
-        print("No migrations available")
-
-    # ====== FILES Commands ======
-    def cmd_files_list(self, args) -> None:
-        """List all session files."""
-
-        from .file_tracker import FileTracker
-
-        if not self.db_path.exists():
-            print(f"Error: Database not found: {self.db_path}")
-            print("Run 'hc-mcp init' first")
-            sys.exit(1)
-
-        async def list_files():
-            async with Database(self.db_path) as db:
-                tracker = FileTracker(db)
-                return await tracker.list_files()
-
-        files = asyncio.run(list_files())
-
-        # Sort files
-        if args.sort == "name":
-            files.sort(key=lambda f: f["filename"])
-        elif args.sort == "size":
-            files.sort(key=lambda f: f["file_size"], reverse=True)
-        elif args.sort == "requests":
-            files.sort(key=lambda f: f["request_count"], reverse=True)
-        # 'date' is default (already sorted by indexed_at DESC)
-
-        if args.format == "json":
-            print(json.dumps(files, indent=2))
-            return
-        if not files:
-            print("No files indexed yet.")
-            return
-
-        # Table format
-        print(f"{'ID':<6} {'Filename':<30} {'Size':>10} {'Requests':>10} {'Indexed At':<20}")
-        print("─" * 80)
-
-        total_size = 0
-        total_requests = 0
-
-        for f in files:
-            size_mb = f["file_size"] / (1024 * 1024)
-            total_size += f["file_size"]
-            total_requests += f["request_count"]
-
-            # Format timestamp
-            indexed_dt = datetime.fromtimestamp(f["indexed_at"])
-            indexed_str = indexed_dt.strftime("%Y-%m-%d %H:%M")
-
-            print(
-                f"{f['id']:<6} {f['filename']:<30} {size_mb:>8.1f} MB {f['request_count']:>10,} {indexed_str:<20}"
+    def process(path):
+        with open_database(db_path) as db:
+            if reindex:
+                return Indexer(db, writer=writer).index_file(
+                    path, force_reindex=True, reject_duplicate=True
+                )
+            return import_file(
+                db, path, sessions / path.name, move=args.move, link=args.link, writer=writer
             )
 
-        print("─" * 80)
-        print(
-            f"Total: {len(files)} files, {total_requests:,} requests, {total_size / (1024 * 1024):.1f} MB"
-        )
-
-    async def _import_file(self, db: Database, source: Path, args) -> dict:
-        """Keep the original file until the new index has been committed."""
-        from .indexer import Indexer
-
-        name = getattr(args, "name", None) or source.name
-        if name != Path(name).name or name in (".", ".."):
-            raise ValueError("Expected a filename without directory components")
-        dest = self.sessions_dir / name
-        created = False
-        try:
-            if source.absolute() != dest.absolute():
-                if args.link:
-                    dest.symlink_to(source.resolve(strict=True))
-                    created = True
-                else:
-                    # Exclusive creation also protects files with the same basename
-                    # in different subdirectories during a recursive import.
-                    with source.open("rb") as src, dest.open("xb") as out:
-                        created = True
-                        await asyncio.to_thread(shutil.copyfileobj, src, out)
-                    shutil.copystat(source, dest)
-            result = await Indexer(db).index_file(dest, force_reindex=True, reject_duplicate=True)
-        except Exception:
-            if created:
-                dest.unlink(missing_ok=True)
-            raise
-        if created and args.move:
-            source.unlink()
-        return result
-
-    def cmd_files_add(self, args) -> None:
-        """Add a session file."""
-        if not self.db_path.exists():
-            sys.exit("Database not initialized. Run 'hc-mcp init' first.")
-
-        async def add_file():
-            async with Database(self.db_path) as db:
-                await db.initialize()
-                return await self._import_file(db, args.path, args)
-
-        try:
-            result = asyncio.run(add_file())
-        except Exception as error:
-            sys.exit(f"Import failed: {error}")
-        print(f"File ID: {result['file_id']}")
-        print(f"Requests added: {result['requests_added']}")
-
-    def cmd_files_add_dir(self, args) -> None:
-        """Add all session files from directory with async parallel processing."""
-        from .file_tracker import FileTracker
-
-        directory = Path(args.directory)
-
-        if not directory.exists():
-            print(f"Error: Directory not found: {directory}")
-            sys.exit(1)
-
-        if not self.db_path.exists():
-            print("Error: Database not initialized")
-            print("Run 'hc-mcp init' first")
-            sys.exit(1)
-
-        print(f"Scanning: {directory}")
-
-        # Scan directory (sync - pathlib glob is efficient)
-        async def scan():
-            async with Database(self.db_path) as db:
-                tracker = FileTracker(db)
-                return tracker.scan_directory(directory, args.pattern, args.recursive)
-
-        files = asyncio.run(scan())
-
-        if not files:
-            print(f"No files matching pattern '{args.pattern}' found.")
-            return
-
-        print(f"Found {len(files)} file(s)\n")
-
-        # Process all files in parallel with async and progress bar
-        async def process_all_files():
-            from tqdm.asyncio import tqdm as async_tqdm
-
-            async with Database(self.db_path) as db:
-                await db.initialize()
-
-                workers = asyncio.Semaphore(4)
-
-                async def process_file(source_path: Path) -> tuple[bool, str, int, str]:
-                    try:
-                        async with workers:
-                            result = await self._import_file(db, source_path, args)
-                        count = result["requests_added"]
-                        return True, f"{count} requests", count, source_path.name
-                    except Exception as error:
-                        return False, str(error), 0, source_path.name
-
-                # Create tasks for all files
-                tasks = [process_file(f) for f in files]
-
-                # Process with progress bar using asyncio.as_completed for real-time updates
-                results = []
-                with async_tqdm(total=len(files), desc="Processing files", unit="file") as pbar:
-                    for coro in asyncio.as_completed(tasks):
-                        result = await coro
-                        results.append(result)
-
-                        # Update progress bar with current file info
-                        success, message, req_count, filename = result
-                        status = "✓" if success else "✗"
-                        pbar.set_postfix_str(f"{status} {filename[:30]}")
-                        pbar.update(1)
-
-                return results
-
-        # Run async processing
-        results = asyncio.run(process_all_files())
-
-        successes = 0
-        total_requests = 0
-        for success, message, count, filename in results:
-            print(f"  [{'✓' if success else '✗'}] {filename}: {message}")
-            successes += int(success)
-            total_requests += count
-        print(f"Added: {successes} files")
-        print(f"Total requests: {total_requests:,}")
-        if successes != len(results):
-            sys.exit(1)
-
-    def cmd_files_remove(self, args) -> None:
-        """Remove a session file."""
-        from .file_tracker import FileTracker
-
-        if not self.db_path.exists():
-            print(f"Error: Database not found: {self.db_path}")
-            sys.exit(1)
-
-        async def do_remove():
-            async with Database(self.db_path) as db:
-                tracker = FileTracker(db)
-                file_info = await tracker.require_file(args.identifier)
-                file_id = file_info["id"]
-
-                print(f"Removing file: {file_info['filename']} (ID: {file_id})")
-
-                # Remove from DB
-                request_count = await tracker.remove_file(file_id)
-                print(f"  ✓ Removed {request_count} requests from database")
-                print("  ✓ Removed file record")
-
-                # Delete physical file
-                if args.delete_file:
-                    file_path = Path(file_info["file_path"])
-                    if file_path.exists():
-                        file_path.unlink()
-                        print(f"  ✓ Deleted file: {file_path}")
-                else:
-                    print()
-                    print(f"File still exists at: {file_info['file_path']}")
-                    print(f"To delete the file, use: hc-mcp files remove {file_id} --delete-file")
-
-        asyncio.run(do_remove())
-
-    def cmd_files_info(self, args) -> None:
-        """Show detailed file information."""
-
-        from .file_tracker import FileTracker
-
-        if not self.db_path.exists():
-            print(f"Error: Database not found: {self.db_path}")
-            sys.exit(1)
-
-        async def do_info():
-            async with Database(self.db_path) as db:
-                tracker = FileTracker(db)
-                file_info = await tracker.require_file(args.identifier)
-                file_id = file_info["id"]
-
-                # Get additional statistics
-                conn = await db.connect()
-                cursor = await conn.execute(
-                    """
-                    SELECT
-                        status_code,
-                        COUNT(*) as count
-                    FROM requests
-                    WHERE file_id = ?
-                    GROUP BY status_code
-                    ORDER BY count DESC
-                    """,
-                    (file_id,),
-                )
-                status_breakdown = [row async for row in cursor]
-
-                cursor = await conn.execute(
-                    """
-                    SELECT
-                        resp_content_category,
-                        COUNT(*) as count
-                    FROM requests
-                    WHERE file_id = ?
-                    GROUP BY resp_content_category
-                    ORDER BY count DESC
-                    """,
-                    (file_id,),
-                )
-                content_breakdown = [row async for row in cursor]
-
-                cursor = await conn.execute(
-                    """
-                    SELECT
-                        MIN(req_timestamp) as first_ts,
-                        MAX(resp_timestamp) as last_ts
-                    FROM requests
-                    WHERE file_id = ?
-                    """,
-                    (file_id,),
-                )
-                time_range = await cursor.fetchone()
-
-                cursor = await conn.execute(
-                    """
-                    SELECT host, COUNT(*) as count
-                    FROM requests
-                    WHERE file_id = ?
-                    GROUP BY host
-                    ORDER BY count DESC
-                    LIMIT 10
-                    """,
-                    (file_id,),
-                )
-                top_hosts = [row async for row in cursor]
-
-                # Print info
-                print(f"File: {file_info['filename']}")
-                print(f"Path: {file_info['file_path']}")
-                print(f"ID: {file_info['id']}")
-                print(f"Size: {file_info['file_size'] / (1024 * 1024):.1f} MB")
-                print(f"SHA256: {file_info['file_hash'][:16]}...")
-                print()
-                indexed_dt = datetime.fromtimestamp(file_info["indexed_at"])
-                print(f"Indexed: {indexed_dt.strftime('%Y-%m-%d %H:%M:%S')}")
-                print(f"Requests: {file_info['request_count']}")
-                print(f"Status: {file_info['status']}")
-
-                if status_breakdown:
-                    print("\nStatus Code Breakdown:")
-                    for status, count in status_breakdown[:5]:
-                        status_str = f"{status}xx" if status is None else str(status)
-                        print(f"  {status_str}: {count}")
-
-                if content_breakdown:
-                    print("\nContent Types:")
-                    for ct, count in content_breakdown[:5]:
-                        print(f"  {ct or 'unknown'}: {count}")
-
-                if time_range and None not in time_range:
-                    first_ts = _display_time(time_range[0])
-                    last_ts = _display_time(time_range[1])
-                    duration = (time_range[1] - time_range[0]) / 1000
-                    print("\nTime Range:")
-                    print(f"  First: {first_ts}")
-                    print(f"  Last: {last_ts}")
-                    print(f"  Duration: {duration:.1f}s")
-
-                if top_hosts:
-                    print("\nTop Hosts:")
-                    for host, count in top_hosts:
-                        print(f"  {host}: {count} requests")
-
-        asyncio.run(do_info())
-
-    def cmd_files_reindex(self, args) -> None:
-        """Reindex session file(s) with async parallel processing."""
-        from .file_tracker import FileTracker
-        from .indexer import Indexer
-
-        if not self.db_path.exists():
-            print(f"Error: Database not found: {self.db_path}")
-            sys.exit(1)
-
-        async def do_reindex():
-            from tqdm.asyncio import tqdm as async_tqdm
-
-            async with Database(self.db_path) as db:
-                await db.initialize()
-                tracker = FileTracker(db)
-
-                # Determine files to reindex
-                if args.all:
-                    files_to_reindex = await tracker.list_files()
-                    if not files_to_reindex:
-                        print("No files to reindex.")
-                        return
-                    print(f"Reindexing {len(files_to_reindex)} file(s)...")
-                else:
-                    if not args.identifier:
-                        print("Error: Must specify file ID/name or --all")
-                        sys.exit(1)
-
-                    file_info = await tracker.require_file(args.identifier)
-                    files_to_reindex = [file_info]
-                    print(f"Reindexing: {file_info['filename']}")
-
-                workers = asyncio.Semaphore(4)
-
-                # Reindex files in parallel with async
-                async def reindex_file(file_info: dict) -> tuple[bool, str, int]:
-                    try:
-                        indexer = Indexer(db)
-                        file_path = Path(file_info["file_path"])
-
-                        if not file_path.exists():
-                            return False, f"{file_info['filename']}: File not found", 0
-
-                        async with workers:
-                            result = await indexer.index_file(file_path, force_reindex=True)
-                        return (
-                            True,
-                            f"{file_info['filename']}: {result['requests_added']} requests",
-                            result["requests_added"],
-                        )
-                    except Exception as e:
-                        return False, f"{file_info['filename']}: Error - {e}", 0
-
-                # Create tasks for all files
-                tasks = [reindex_file(f) for f in files_to_reindex]
-
-                # Process with progress bar
-                results = []
-                with async_tqdm(
-                    total=len(files_to_reindex), desc="Reindexing files", unit="file"
-                ) as pbar:
-                    for coro in asyncio.as_completed(tasks):
-                        result = await coro
-                        results.append(result)
-                        success, message, req_count = result
-                        status = "✓" if success else "✗"
-                        pbar.set_postfix_str(f"{status} {message[:50]}")
-                        pbar.update(1)
-
-                return results
-
-        results = asyncio.run(do_reindex())
-
-        if not results:
-            return
-
-        # Display summary
-        print()
-        success_count = 0
-        failed_count = 0
-        total_requests = 0
-
-        for success, message, req_count in results:
-            status = "✓" if success else "✗"
-            print(f"  [{status}] {message}")
-
-            if success:
-                success_count += 1
-                total_requests += req_count
+    failures = 0
+    count = 0
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {executor.submit(process, p): p for p in paths}
+        label = "Reindexing files" if reindex else "Processing files"
+        for future in tqdm(as_completed(futures), total=len(paths), desc=label, unit="file"):
+            path = futures[future]
+            try:
+                result = future.result()
+            except (OSError, ValueError, sqlite3.Error) as error:
+                failures += 1
+                tqdm.write(f"[failed] {path.name}: {error}")
             else:
-                failed_count += 1
+                count += result["requests_added"]
+                tqdm.write(f"[ok] {path.name}: {result['requests_added']} requests")
+    print(f"Success: {len(paths) - failures}  Failed: {failures}  Total requests: {count:,}")
+    if failures:
+        raise SystemExit(1)
 
-        print("\nSummary:")
-        print(f"  Success: {success_count}")
-        print(f"  Failed: {failed_count}")
-        print(f"  Total requests: {total_requests:,}")
-        if failed_count:
-            sys.exit(1)
 
-    def cmd_files_check(self, args) -> None:
-        """Check consistency between DB and filesystem."""
-        from .file_tracker import FileTracker
-        from .indexer import Indexer
-
-        if not self.db_path.exists():
-            print(f"Error: Database not found: {self.db_path}")
-            sys.exit(1)
-
-        async def do_check():
-            async with Database(self.db_path) as db:
-                print("Checking consistency...")
-                tracker = FileTracker(db)
-                issues = await tracker.check_consistency()
-
-                if not any(issues.values()):
-                    print("✓ No issues found")
-                    return
-
-                print("\nIssues found:\n")
-
-                # Orphaned
-                if issues["orphaned"]:
-                    print("Orphaned (in DB, but file missing):")
-                    for f in issues["orphaned"]:
-                        print(f"  - {f['filename']} (ID: {f['id']}, {f['request_count']} requests)")
-                    print()
-
-                # Modified
-                if issues["modified"]:
-                    print("Modified (file changed):")
-                    for f in issues["modified"]:
-                        print(f"  - {f['filename']} (ID: {f['id']})")
-                        print(f"    DB Hash: {f['db_hash'][:12]}...")
-                        print(f"    File Hash: {f['file_hash'][:12]}...")
-                    print()
-
-                print("Summary:")
-                print(f"  Orphaned: {len(issues['orphaned'])} files")
-                print(f"  Modified: {len(issues['modified'])} files")
-                print()
-                if not args.fix:
-                    print("Run with --fix to automatically fix these issues.")
-                else:
-                    print("\nFixing issues...")
-                    await db.initialize()
-                    failed = False
-
-                    # Remove orphaned
-                    for f in issues["orphaned"]:
-                        await tracker.remove_file(f["id"])
-                        print(f"  ✓ Removed orphaned: {f['filename']}")
-
-                    # Reindex modified
-                    if issues["modified"]:
-                        indexer = Indexer(db)
-
-                        for f in issues["modified"]:
-                            try:
-                                file_path = Path(f["file_path"])
-                                result = await indexer.index_file(file_path, force_reindex=True)
-                                print(
-                                    f"  ✓ Reindexed: {f['filename']} ({result['requests_added']} requests)"
-                                )
-                            except Exception as e:
-                                failed = True
-                                print(f"  ✗ Failed to reindex {f['filename']}: {e}")
-
-                    if failed:
-                        sys.exit(1)
-                    print("\n✓ Issues fixed")
-
-        asyncio.run(do_check())
-
-    # ====== CONFIG Commands ======
-    def cmd_config_get(self, args) -> None:
-        """Get configuration value(s)."""
-        if not self.config_path.exists():
-            print(f"Error: Config not found: {self.config_path}")
-            print("Run 'hc-mcp init' first")
-            sys.exit(1)
-
-        if args.key:
-            # Get specific key
-            value = self.config.get(args.key, f"<key '{args.key}' not found>")
-            print(f"{args.key}: {value}")
-        else:
-            # Show all config
-            for key, value in self.config.items():
-                print(f"{key}: {value}")
-
-    def cmd_config_set(self, args) -> None:
-        """Set configuration value."""
-        if not self.config_path.exists():
-            print(f"Error: Config not found: {self.config_path}")
-            print("Run 'hc-mcp init' first")
-            sys.exit(1)
-
-        # Update config
-        self.config[args.key] = args.value
-        self._save_config()
-        print(f"✓ Updated {args.key} = {args.value}")
-
-    # ====== SEARCH Commands ======
-    def cmd_search(self, args) -> None:
-        """Search requests with filters."""
-        from .query_engine import CookieFilter, HeaderFilter, QueryEngine, SearchFilters
-
-        if not self.db_path.exists():
-            print("Error: Database not initialized")
-            print("Run 'hc-mcp init' first")
-            sys.exit(1)
-
-        # Build filters from args
-        filters = SearchFilters(
-            method=args.method,
-            url=args.url,
-            host=args.host,
-            path=args.path,
-            limit=args.limit,
-            offset=args.offset,
-            sort_desc=not args.asc,
-        )
-
-        # Map sort options
-        sort_map = {
-            "time": "req_timestamp",
-            "duration": "duration_ms",
-            "status": "status_code",
-        }
-        filters.sort_by = sort_map.get(args.sort, "req_timestamp")
-
-        # Status filters
-        if args.status:
-            filters.status_codes = [args.status]
-        if args.status_min is not None:
-            filters.status_min = args.status_min
-        if args.status_max is not None:
-            filters.status_max = args.status_max
-
-        # Header filters
-        if args.header:
-            for h in args.header:
-                if ":" in h:
-                    key, value = h.split(":", 1)
-                    hf = HeaderFilter(key=key if key else None, value=value if value else None)
-                    filters.headers.append(hf)
-
-        # Cookie filters
-        if args.cookie:
-            for c in args.cookie:
-                if ":" in c:
-                    key, value = c.split(":", 1)
-                    cf = CookieFilter(key=key if key else None, value=value if value else None)
-                    filters.cookies.append(cf)
-
-        # Body search
-        if args.body:
-            filters.body_search = args.body
-
-        # Execute search with async
-        async def do_search():
-            async with Database(self.db_path) as db:
-                # Resolve file IDs if specified
-                if args.file:
-                    from .file_tracker import FileTracker
-
-                    tracker = FileTracker(db)
-                    file_ids = []
-                    for file_spec in args.file:
-                        file_id = await tracker.resolve_file_id(file_spec)
-                        if not file_id:
-                            print(f"Warning: File not found: {file_spec}")
-                            continue
-                        file_ids.append(file_id)
-
-                    if not file_ids:
-                        print("Error: No valid files specified")
-                        sys.exit(1)
-
-                    filters.file_ids = file_ids
-
-                engine = QueryEngine(db)
-                results = await engine.search_requests(filters)
-                total = await engine.count_requests(filters)
-                return results, total
-
-        results, total = asyncio.run(do_search())
-
-        if args.format == "json":
-            import json
-
-            output = {
-                "total": total,
-                "count": len(results),
-                "offset": args.offset,
-                "limit": args.limit,
-                "results": results,
-            }
-            print(json.dumps(output, indent=2))
-        else:
-            # Table format
-            if not results:
-                print(f"No results found (total: {total})")
+def _files(db: sqlite3.Connection, path: Path, sessions: Path, args: argparse.Namespace) -> None:
+    tracker = FileTracker(db)
+    match args.files_command:
+        case "list":
+            files = tracker.list_files(sort_by=args.sort)
+            if args.format == "json":
+                _print(files)
                 return
+            print(f"{'ID':>6} {'Requests':>10} {'Size (MiB)':>12} Filename")
+            for f in files:
+                print(
+                    f"{f['id']:>6} {f['request_count']:>10} {f['file_size'] / 2**20:>12.2f} {f['filename']}"
+                )
+        case "add":
+            name = args.name if args.name is not None else args.path.name
+            if not name or Path(name).name != name or name in (".", ".."):
+                raise ValueError("Expected a filename without directory components")
+            _print(import_file(db, args.path, sessions / name, move=args.move, link=args.link))
+        case "add-dir":
+            if not args.directory.is_dir():
+                raise ValueError("Expected a directory")
+            scan = args.directory.rglob if args.recursive else args.directory.glob
+            paths = sorted(p for p in scan(args.pattern) if p.is_file())
+            _batch(path, paths, sessions, args)
+        case "reindex":
+            if args.all == bool(args.identifier):
+                raise ValueError("Specify one file or --all")
+            files = tracker.list_files() if args.all else [tracker.require_file(args.identifier)]
+            _batch(path, [Path(f["file_path"]) for f in files], sessions, args)
+        case "relocate":
+            _print(Indexer(db).index_file(args.path, relocate_from=args.file_id))
+        case "remove":
+            if args.delete_file:
+                count = remove_managed_file(db, args.identifier)
+            else:
+                count = tracker.remove_file(tracker.require_file(args.identifier)["id"])
+            print(f"Removed {count} requests")
+        case "info":
+            file = tracker.require_file(args.identifier)
+            _print(
+                dict(file=file, stats=QueryEngine(db).get_stats(StatsOptions(file_id=file["id"])))
+            )
+        case "check":
+            failed = False
+            issues = 0
+            for file in tracker.list_files():
+                source = Path(file["file_path"])
+                try:
+                    if not source.exists():
+                        issues += 1
+                        print(f"Missing: {source}")
+                        if args.fix:
+                            tracker.remove_file(file["id"])
+                    elif compute_file_hash(source) != file["file_hash"]:
+                        issues += 1
+                        print(f"Modified: {source}")
+                        if args.fix:
+                            Indexer(db).index_file(source, reject_duplicate=True)
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    failed = True
+                    print(f"{source}: {error}")
+            if failed:
+                raise SystemExit(1)
+            print(f"Issues found: {issues}")
 
-            print(f"\nFound {total} total requests, showing {len(results)}:\n")
 
-            # Print table header
-            print(f"{'ID':<8} {'Method':<8} {'Status':<8} {'Host':<30} {'Path':<40}")
-            print("=" * 100)
+def _pair(text: str) -> PairFilter:
+    key, separator, value = text.partition(":")
+    if not separator:
+        raise ValueError("Expected a key:value filter")
+    return PairFilter(key=key or None, value=value or None)
 
-            # Print rows
-            for r in results:
-                req_id = str(r["id"])
-                method = r["method"] or "N/A"
-                status = str(r["status_code"]) if r["status_code"] else "N/A"
-                host = (r["host"] or "N/A")[:29]
-                path = (r["path"] or "N/A")[:39]
 
-                print(f"{req_id:<8} {method:<8} {status:<8} {host:<30} {path:<40}")
+def _redact_metadata(data: dict) -> None:
+    if data["url"]:
+        data["url"] = redact_url(data["url"])
+    if data["path"]:
+        data["path"] = "/"
+    for key in (
+        "req_content_type",
+        "resp_content_type",
+        "req_stored_encoding",
+        "resp_stored_encoding",
+    ):
+        if data[key]:
+            data[key] = REDACTED
 
-            print(f"\nShowing {args.offset + 1}-{args.offset + len(results)} of {total}")
 
-    # ====== STATS Commands ======
-    def cmd_stats(self, args) -> None:
-        """Show statistics."""
-        from .file_tracker import FileTracker
-        from .query_engine import QueryEngine
+def _search(db: sqlite3.Connection, args: argparse.Namespace) -> None:
+    tracker = FileTracker(db)
+    filters = SearchFilters(
+        method=args.method,
+        url=args.url,
+        host=args.host,
+        path=args.path,
+        limit=args.limit,
+        offset=args.offset,
+        sort_desc=not args.asc,
+        body_search=args.body,
+        fields="full",
+        sort_by={"time": "req_timestamp", "duration": "duration_ms", "status": "status_code"}[
+            args.sort
+        ],
+        status_codes=[args.status] if args.status is not None else None,
+        status_min=args.status_min,
+        status_max=args.status_max,
+        headers=[_pair(text) for text in args.header or []],
+        cookies=[_pair(text) for text in args.cookie or []],
+        file_ids=[tracker.require_file(f)["id"] for f in args.file] if args.file else None,
+        include_total=True,
+    )
+    page = QueryEngine(db).page(filters)
+    if args.redact:
+        for row in page["results"]:
+            _redact_metadata(row)
+    if args.format == "json":
+        _print(page)
+        return
+    for row in page["results"]:
+        print(
+            f"{row['id']:>8} {row['method'] or '-':<8} {row['status_code'] or '-'} {row['url'] or '-'}"
+        )
+    print(f"Showing {page['count']} of {page['total']} requests")
 
-        if not self.db_path.exists():
-            print("Error: Database not initialized")
-            print("Run 'hc-mcp init' first")
-            sys.exit(1)
 
-        # Execute with async
-        async def do_stats():
-            async with Database(self.db_path) as db:
-                # Resolve file ID if specified
-                file_id = None
-                if args.file:
-                    tracker = FileTracker(db)
-                    file_id = await tracker.resolve_file_id(args.file)
-                    if not file_id:
-                        print(f"File not found: {args.file}")
-                        sys.exit(1)
+def _details(db: sqlite3.Connection, args: argparse.Namespace) -> None:
+    level = {
+        "full": DetailLevel.FULL,
+        "headers": DetailLevel.HEADERS_ONLY,
+        "request": DetailLevel.REQUEST_ONLY,
+        "response": DetailLevel.RESPONSE_ONLY,
+        "metadata": DetailLevel.METADATA,
+    }[args.level]
+    limit = None if args.full_body else 1000
+    data = DetailFetcher(db).get_request_details(
+        args.request_id, level, body_limit=0 if args.redact else limit, include_preview=False
+    )
+    if data is None:
+        raise ValueError(f"Unknown request ID {args.request_id}")
+    if args.redact:
+        _redact_metadata(data)
+        for name in ("request", "response"):
+            if name in data:
+                redact_fields(data[name])
+    for name, prefix in (("request", "req"), ("response", "resp")):
+        if (side := data.get(name)) and "body" in side:
+            raw = side["body"]
+            body = encode_body(raw, data[f"{prefix}_stored_encoding"])
+            side["body"] = dict(**body, truncated=len(raw) < side["body_size"])
+            if args.format == "pretty" and args.pretty_json and body["encoding"] == "utf-8":
+                try:
+                    side["body"]["data"] = json.loads(body["data"])
+                except json.JSONDecodeError:
+                    pass
+    if args.format == "json":
+        _print(data)
+        return
+    for name in ("request", "response"):
+        if (side := data.pop(name, None)) is not None:
+            print(name.upper())
+            for entry in side["headers"]:
+                print(f"{entry['name']}: {entry['value']}")
+            _print({k: v for k, v in side.items() if k != "headers"})
+    _print(data)
 
-                engine = QueryEngine(db)
-                stats = await engine.get_stats(file_id)
-                return stats
 
-        stats = asyncio.run(do_stats())
+def run(args: argparse.Namespace) -> None:
+    root = args.data_dir.absolute()
+    path = root / "index.db"
+    sessions = root / "sessions"
+    if args.command == "server":
+        from .server import main
 
-        if args.format == "json":
-            import json
-
-            print(json.dumps(stats, indent=2))
-        else:
-            # Table format
-            print("\n=== HTTP Request Statistics ===\n")
-
-            print(f"Total Requests: {stats['total_requests']}\n")
-
-            # By method
-            if stats["by_method"]:
-                print("Requests by Method:")
-                for method, count in stats["by_method"].items():
-                    print(f"  {method or 'N/A':<10} {count:>6}")
-                print()
-
-            # By status code
-            if stats["by_status"]:
-                print("Top Status Codes:")
-                for status, count in list(stats["by_status"].items())[:10]:
-                    print(f"  {status or 'N/A':<10} {count:>6}")
-                print()
-
-            # By content category
-            if stats["by_content_category"]:
-                print("Content Categories:")
-                for cat, count in stats["by_content_category"].items():
-                    print(f"  {cat or 'N/A':<15} {count:>6}")
-                print()
-
-            # Top hosts
-            if stats["top_hosts"]:
-                print("Top Hosts:")
-                for host, count in stats["top_hosts"].items():
-                    host_display = (host or "N/A")[:50]
-                    print(f"  {host_display:<50} {count:>6}")
-                print()
-
-            # Time range
-            if stats["time_range"]["start"] is not None:
-                start = _display_time(stats["time_range"]["start"])
-                end = _display_time(stats["time_range"]["end"])
-                print(f"Time Range: {start} to {end}\n")
-
-            # Duration stats
-            if stats["duration"]["avg_ms"] is not None:
-                print("Duration Statistics:")
-                print(f"  Average: {stats['duration']['avg_ms']:.2f} ms")
-                print(f"  Min: {stats['duration']['min_ms']} ms")
-                print(f"  Max: {stats['duration']['max_ms']} ms")
-                print()
-
-            # Body sizes
-            print("Body Sizes:")
-            print(f"  Total Request: {stats['body_sizes']['total_req_bytes']:,} bytes")
-            print(f"  Total Response: {stats['body_sizes']['total_resp_bytes']:,} bytes")
-            print(f"  Avg Request: {stats['body_sizes']['avg_req_bytes']:.2f} bytes")
-            print(f"  Avg Response: {stats['body_sizes']['avg_resp_bytes']:.2f} bytes")
-
-    # ====== KEYS Commands ======
-    def cmd_keys(self, args) -> None:
-        """List available header/cookie keys."""
-        from .query_engine import QueryEngine
-
-        if not self.db_path.exists():
-            print("Error: Database not initialized")
-            print("Run 'hc-mcp init' first")
-            sys.exit(1)
-
-        # Execute with async
-        async def do_keys():
-            async with Database(self.db_path) as db:
-                engine = QueryEngine(db)
-
-                if args.prefix:
-                    return await engine.autocomplete_key(args.prefix, args.type, args.limit)
-                keys = await engine.get_available_keys(args.type)
-                return keys[: args.limit] if args.limit else keys
-
-        keys = asyncio.run(do_keys())
-
-        if args.prefix:
-            print(f"\nKeys matching '{args.prefix}*':")
-            for key in keys:
-                print(f"  {key}")
-        else:
-            print(f"\nAvailable {args.type} keys:\n")
-            print(f"{'Key Name':<50} {'Usage Count':<15}")
-            print("=" * 65)
-
-            for k in keys:
-                print(f"{k['name']:<50} {k['usage_count']:<15}")
-
-            print(f"\nTotal: {len(keys)} keys")
-
-    # ====== DETAILS Commands ======
-    def cmd_details(self, args) -> None:
-        """Show request details."""
-        from .detail_fetcher import DetailFetcher, DetailLevel
-
-        if not self.db_path.exists():
-            print("Error: Database not initialized")
-            print("Run 'hc-mcp init' first")
-            sys.exit(1)
-
-        # Map CLI level to enum
-        level_map = {
-            "full": DetailLevel.FULL,
-            "headers": DetailLevel.HEADERS_ONLY,
-            "request": DetailLevel.REQUEST_ONLY,
-            "response": DetailLevel.RESPONSE_ONLY,
-            "metadata": DetailLevel.METADATA,
-        }
-        detail_level = level_map.get(args.level, DetailLevel.FULL)
-
-        # Execute with async
-        async def do_details():
-            async with Database(self.db_path) as db:
-                fetcher = DetailFetcher(db)
-                details = await fetcher.get_request_details(args.request_id, detail_level)
-                return details
-
-        details = asyncio.run(do_details())
-
-        if not details:
-            print(f"Request not found: {args.request_id}")
-            sys.exit(1)
-
-        if args.format == "json":
-            import json
-
-            # Convert bytes to base64 for JSON serialization
-            def make_json_safe(obj):
-                if isinstance(obj, bytes):
-                    import base64
-
-                    return base64.b64encode(obj).decode("ascii")
-                elif isinstance(obj, dict):
-                    return {k: make_json_safe(v) for k, v in obj.items()}
-                elif isinstance(obj, list):
-                    return [make_json_safe(item) for item in obj]
-                return obj
-
-            print(json.dumps(make_json_safe(details), indent=2))
-        else:
-            # Pretty format
-
-            print("\n" + "=" * 80)
-            print(f"REQUEST DETAILS - ID {details['id']}")
-            print("=" * 80)
-
-            # Basic info
-            print(f"\nMethod: {details['method']}")
-            print(f"URL: {details['url']}")
-            print(f"Host: {details['host']}")
-            print(f"Path: {details['path']}")
-            print(f"Status: {details['status_code']}")
-
-            if details.get("req_timestamp") is not None:
-                req_time = _display_time(details["req_timestamp"])
-                print(f"Request Time: {req_time}")
-
-            if details.get("resp_timestamp") is not None:
-                resp_time = _display_time(details["resp_timestamp"])
-                print(f"Response Time: {resp_time}")
-
-            if details.get("duration_ms") is not None:
-                print(f"Duration: {details['duration_ms']} ms")
-
-            # Request section
-            if "request" in details:
-                print("\n" + "-" * 80)
-                print("REQUEST")
-                print("-" * 80)
-
-                print(f"\nContent-Type: {details.get('req_content_type', 'N/A')}")
-                print(f"Body Size: {details['request']['body_size']} bytes")
-
-                print("\nHeaders:")
-                print(DetailFetcher.format_headers(details["request"]["headers"]))
-
-                if details["request"]["cookies"]:
-                    print("\nCookies:")
-                    print(DetailFetcher.format_cookies(details["request"]["cookies"]))
-
-                if "body" in details["request"]:
-                    print("\nBody:")
-                    body = details["request"]["body"]
-                    if isinstance(body, bytes):
-                        # Try to decode
-                        try:
-                            body_str = body.decode("utf-8", errors="replace")
-
-                            # Try to pretty-print JSON if requested
-                            if args.pretty_json and details.get(
-                                "req_content_type", ""
-                            ).lower().startswith("application/json"):
-                                try:
-                                    import json
-
-                                    json_obj = json.loads(body_str)
-                                    body_str = json.dumps(json_obj, indent=2, ensure_ascii=False)
-                                except Exception:
-                                    pass  # Not valid JSON, use raw string
-
-                            if not args.full_body and len(body_str) > 1000:
-                                body_str = (
-                                    body_str[:1000] + f"\n... ({len(body) - 1000} more bytes)"
-                                )
-                            print(body_str)
-                        except Exception:
-                            print(f"(binary data, {len(body)} bytes)")
-                    else:
-                        print(body)
-                elif details["request"].get("body_preview"):
-                    print("\nBody Preview:")
-                    print(details["request"]["body_preview"])
-
-            # Response section
-            if "response" in details:
-                print("\n" + "-" * 80)
-                print("RESPONSE")
-                print("-" * 80)
-
-                print(f"\nContent-Type: {details.get('resp_content_type', 'N/A')}")
-                print(f"Content Category: {details.get('resp_content_category', 'N/A')}")
-                print(f"Body Size: {details['response']['body_size']} bytes")
-
-                print("\nHeaders:")
-                print(DetailFetcher.format_headers(details["response"]["headers"]))
-
-                if details["response"]["cookies"]:
-                    print("\nSet-Cookie:")
-                    print(DetailFetcher.format_cookies(details["response"]["cookies"]))
-
-                if "body" in details["response"]:
-                    print("\nBody:")
-                    body = details["response"]["body"]
-                    if isinstance(body, bytes):
-                        # Try to decode
-                        try:
-                            body_str = body.decode("utf-8", errors="replace")
-
-                            # Try to pretty-print JSON if requested
-                            if args.pretty_json and details.get(
-                                "resp_content_type", ""
-                            ).lower().startswith("application/json"):
-                                try:
-                                    import json
-
-                                    json_obj = json.loads(body_str)
-                                    body_str = json.dumps(json_obj, indent=2, ensure_ascii=False)
-                                except Exception:
-                                    pass  # Not valid JSON, use raw string
-
-                            if not args.full_body and len(body_str) > 1000:
-                                body_str = (
-                                    body_str[:1000] + f"\n... ({len(body) - 1000} more bytes)"
-                                )
-                            print(body_str)
-                        except Exception:
-                            print(f"(binary data, {len(body)} bytes)")
-                    else:
-                        print(body)
-                elif details["response"].get("body_preview"):
-                    print("\nBody Preview:")
-                    print(details["response"]["body_preview"])
-
-            print("\n" + "=" * 80)
+        try:
+            options = (
+                ServerOptions.model_validate_json(args.config.read_bytes())
+                if args.config
+                else ServerOptions()
+            )
+        except ValidationError as error:
+            issue = error.errors(include_input=False, include_url=False)[0]
+            raise ValueError(f"Invalid server configuration ({issue['type']})") from None
+        main(args.db_path or path, options, args.log_level)
+        return
+    if args.command == "init":
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sessions.mkdir(mode=0o700, exist_ok=True)
+        with open_database(path, create=True):
+            print(f"Index ready: {path}")
+        return
+    if args.command == "db" and args.db_command == "rebuild":
+        count = rebuild(sessions, args.output, pattern=args.pattern)
+        print(f"Built {args.output} from {count} files")
+        return
+    with open_database(path) as db:
+        match args.command:
+            case "db":
+                match args.db_command:
+                    case "status":
+                        _print(database_stats(db))
+                    case "stats":
+                        _print(
+                            dict(
+                                **database_stats(db),
+                                bytes=path.stat().st_size,
+                                statistics=QueryEngine(db).get_stats(StatsOptions()),
+                            )
+                        )
+                    case "vacuum":
+                        db.execute("VACUUM")
+                        db.execute("PRAGMA optimize=0x10002")
+                    case "reset":
+                        if args.confirm or input("Clear all indexed data? [y/N] ").lower() == "y":
+                            with transaction(db, write=True):
+                                for table in (
+                                    "session_files",
+                                    "header_keys",
+                                    "cookie_keys",
+                                    "json_paths",
+                                ):
+                                    db.execute(f"DELETE FROM {table}")
+            case "files":
+                _files(db, path, sessions, args)
+                if args.files_command not in {"list", "info"}:
+                    db.execute("PRAGMA optimize=0x10002")
+            case "search":
+                _search(db, args)
+            case "details":
+                _details(db, args)
+            case "stats":
+                file_id = FileTracker(db).require_file(args.file)["id"] if args.file else None
+                stats = QueryEngine(db).get_stats(StatsOptions(file_id=file_id))
+                if args.format == "json":
+                    _print(stats)
+                else:
+                    for name, value in stats.items():
+                        print(f"{name.replace('_', ' ').title()}:")
+                        if isinstance(value, dict):
+                            for key, n in value.items():
+                                print(f"  {key}: {n}")
+                        else:
+                            print(f"  {value}")
+            case "keys":
+                if args.limit < 1:
+                    raise ValueError("Expected a positive limit")
+                for key in QueryEngine(db).get_available_keys(
+                    args.type, prefix=args.prefix or "", limit=args.limit
+                ):
+                    print(f"{key['name']}  {key['usage_count']}")

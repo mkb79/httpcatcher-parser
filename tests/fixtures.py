@@ -43,3 +43,32 @@ def metadata(identifier: int = 1, flags: int = 0) -> bytes:
 
 def event(kind: int, time: int, count: int, identifier: int = 1) -> bytes:
     return frame(kind, pack(">QI", time, count), identifier)
+
+
+AUTH_FLOW = (
+    PREFIX
+    + connection()
+    + metadata()
+    + frame(3, b"POST /login HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    + event(5, 1040, 0)
+    + frame(4, b"secret-input")
+    + frame(
+        6,
+        b"HTTP/1.1 302 Found\r\nSet-Cookie: sid=secret-cookie; Path=/secret-scope; HttpOnly\r\n"
+        b"Location: /account?code=secret-location\r\nContent-Type: text/plain; x=secret-type\r\n\r\n",
+    )
+    + event(8, 1050, 0)
+    + frame(7, b"secret-token")
+    + frame(9)
+    + metadata(2)
+    + frame(
+        3,
+        b"GET https://secret-user@example.test/secret-path?code=secret-query HTTP/1.1\r\n"
+        b"Authorization: Bearer secret-token\r\nCookie: sid=secret-cookie\r\n\r\n",
+        2,
+    )
+    + event(5, 1060, 0, 2)
+    + frame(6, b"HTTP/1.1 200 OK\r\n\r\n", 2)
+    + event(8, 1070, 0, 2)
+    + frame(9, identifier=2)
+)

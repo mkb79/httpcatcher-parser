@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
-from collections.abc import Iterator
+import hashlib
+import os
+import sqlite3
+import stat
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
-from typing import Literal
+from typing import BinaryIO, Literal
 from urllib.parse import urlsplit
 
 from ..content import DEFAULT_MAX_DECODED_BYTES, ContentError, decode_content
 from ..frames import FrameType, iter_frames
 from ..session import BodyIndex, Exchange, Session
+from .body_store import EXTERNAL_THRESHOLD, PREVIEW_BYTES, Body, fingerprint
 from .content_analyzer import categorize_content_type
-from .database import Database
-from .file_tracker import FileTracker, compute_file_hash
+from .database import transaction
+from .errors import ToolError
+from .file_tracker import FileTracker
+from .projection import MAX_STRUCTURED_BYTES, Projection, public_name
+from .shapes import ShapeIndex
 
 
 def _parse_cookies_from_headers(
@@ -88,25 +95,6 @@ def _read_frames(bodies: BodyIndex) -> Session:
     return session
 
 
-def _body(bodies: BodyIndex, exchange: Exchange, kind: FrameType) -> bytes:
-    message = exchange.request if kind is FrameType.REQUEST_BODY else exchange.response
-    if not message.body_size:
-        return b""
-    if encoding := message.content_encoding:
-        try:
-            _, data = decode_content(
-                bodies.chunks(exchange.id, kind),
-                encoding,
-                limit=DEFAULT_MAX_DECODED_BYTES,
-                include_payload=True,
-            )
-            return data or b""
-        except ContentError:
-            # Decoding can consume part of the stream. Read the original ranges again.
-            pass
-    return b"".join(bodies.chunks(exchange.id, kind))
-
-
 def _endpoint(exchange: Exchange) -> tuple[str | None, int | None, str | None]:
     target = exchange.target
     path = target if target.startswith("/") else None
@@ -133,223 +121,311 @@ def _timestamp(value: int | None) -> int | None:
     return value if value is not None and value < 2**63 else None
 
 
-def _pairs_json(pairs: list[tuple[str, str]]) -> str:
-    return json.dumps([{"name": name, "value": value} for name, value in pairs])
+def _body(bodies: BodyIndex, exchange: Exchange, kind: FrameType) -> Body:
+    message = exchange.request if kind is FrameType.REQUEST_BODY else exchange.response
+    encoding = message.content_encoding
+    if encoding and message.body_size:
+        try:
+            size, data = decode_content(
+                bodies.chunks(exchange.id, kind),
+                encoding,
+                limit=DEFAULT_MAX_DECODED_BYTES,
+                include_payload=True,
+            )
+            return Body(size, iter((data or b"",)))
+        except ContentError:
+            # Decoding can consume part of the stream. Reopen the original ranges.
+            pass
+    ranges = None
+    if message.body_size >= EXTERNAL_THRESHOLD and message.header("Content-Encoding") is None:
+        ranges = bodies.ranges[exchange.id, kind]
+    return Body(message.body_size, bodies.chunks(exchange.id, kind), encoding or None, ranges)
+
+
+def _open_session(path: Path, roots: tuple[Path, ...] | None) -> BinaryIO:
+    if roots is None:  # Local management commands also support explicitly linked files.
+        if not path.is_file():
+            raise ToolError("Expected a regular session file")
+        return path.open("rb")
+
+    if (
+        not path.is_absolute()
+        or ".." in path.parts
+        or not any(root in path.parents for root in roots)
+    ):
+        raise ToolError("Expected an absolute path under an allowed import directory")
+    try:
+        if os.open not in os.supports_dir_fd:
+            if path.resolve(strict=True) != path or not path.is_file():
+                raise ToolError("Expected a regular session file without symlinks")
+            return path.open("rb")
+
+        # Pin each directory while opening its child. A path check followed by
+        # a normal open would allow an intermediate directory to become a link.
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        parent = os.open(path.anchor, flags | os.O_DIRECTORY)
+        try:
+            for name in path.parts[1:-1]:
+                child = os.open(name, flags | os.O_DIRECTORY, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent)
+        finally:
+            os.close(parent)
+        return os.fdopen(fd, "rb")
+    except OSError:
+        raise ToolError(
+            "Cannot open session. Check permissions, existence and symlinks, including parent directories."
+        ) from None
 
 
 class Indexer:
-    """Replace one file and its search data in a single transaction."""
+    """Replace a session and all its derived rows atomically."""
 
-    def __init__(self, db: Database):
+    def __init__(self, db: sqlite3.Connection, *, writer: AbstractContextManager | None = None):
         self.db = db
+        self.writer = writer or nullcontext()
 
-    async def index_file(
-        self, file_path: Path, force_reindex: bool = False, *, reject_duplicate: bool = False
+    def index_file(
+        self,
+        file_path: Path,
+        force_reindex: bool = False,
+        *,
+        reject_duplicate: bool = False,
+        relocate_from: int | None = None,
+        before_commit: Callable[[], None] | None = None,
+        max_bytes: int | None = None,
+        import_roots: tuple[Path, ...] | None = None,
     ) -> dict:
-        file_path = file_path.absolute()
-        before = file_path.stat()
-        file_hash = await compute_file_hash(file_path)
+        path = file_path.absolute() if import_roots is None else file_path
         tracker = FileTracker(self.db)
+        with _open_session(path, import_roots) as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ToolError("Expected a regular session file")
+            if max_bytes is not None and before.st_size > max_bytes:
+                raise ToolError("Session exceeds the configured file size limit.")
 
-        # A shared SQLite connection has one transaction, even across asyncio tasks.
-        async with self.db.index_lock:
-            conn = await self.db.connect()
-            if not force_reindex:
-                existing = await tracker.indexed_id(file_path, file_hash)
-                if existing is not None:
-                    return {
-                        "indexed": False,
-                        "requests_added": 0,
-                        "file_id": existing,
-                        "reason": "unchanged",
-                    }
+            def check_file() -> None:
+                if fingerprint(before) != fingerprint(os.fstat(source.fileno())) or fingerprint(
+                    before
+                ) != fingerprint(path.stat()):
+                    raise OSError("Session changed during indexing")
 
-            with file_path.open("rb") as source:
+            check_file()
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+            check_file()
+
+            def finish() -> None:
+                check_file()
+                if before_commit is not None:
+                    before_commit()
+
+            if relocate_from is not None:
+                with self.writer, transaction(self.db, write=True):
+                    check_file()
+                    tracker.relocate(relocate_from, path, digest, import_roots)
+                    finish()
+                return dict(
+                    indexed=False, requests_added=0, file_id=relocate_from, reason="relocated"
+                )
+
+            # Avoid parsing known files, but repeat the decision in the write
+            # transaction. A concurrent importer may have replaced the entry.
+            def find_digest() -> sqlite3.Row | None:
+                return self.db.execute(
+                    "SELECT id, file_path FROM session_files WHERE file_hash=?", (digest,)
+                ).fetchone()
+
+            known = not force_reindex and find_digest() is not None
+            if not known:
+                source.seek(0)
                 bodies = BodyIndex(source)
-                session = await asyncio.to_thread(_read_frames, bodies)
-                try:
-                    await conn.execute("BEGIN IMMEDIATE")
-                    if reject_duplicate and (
-                        duplicate := await tracker.find_duplicate_by_hash(file_hash)
-                    ):
-                        raise ValueError(f"Duplicate of {duplicate['file_path']}")
-                    file_id = await tracker.record_file(file_path, file_hash)
-                    await conn.execute("DELETE FROM requests WHERE file_id = ?", (file_id,))
-                    await self._bulk_insert(file_id, session, bodies)
-                    after = file_path.stat()
-                    if (
-                        (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
-                        or before.st_size != after.st_size
-                        or before.st_mtime_ns != after.st_mtime_ns
-                    ):
-                        raise OSError("Session changed during indexing")
-                    await conn.commit()
-                except BaseException:
-                    await conn.rollback()
-                    raise
+                session = _read_frames(bodies)
+            with self.writer, transaction(self.db, write=True):
+                check_file()
+                existing = find_digest()
+                if existing is not None:
+                    file_id = existing["id"]
+                    if existing["file_path"] != str(path):
+                        if reject_duplicate:
+                            raise ValueError(f"Duplicate of file ID {file_id}")
+                        return dict(
+                            indexed=False, requests_added=0, file_id=file_id, reason="duplicate"
+                        )
+                    if not force_reindex:
+                        tracker.refresh_stamp(file_id, before)
+                        finish()
+                        return dict(
+                            indexed=False, requests_added=0, file_id=file_id, reason="unchanged"
+                        )
+                if known:
+                    raise ToolError("Index changed during import. Retry the operation.")
+                file_id = tracker.record_file(path, digest)
+                self.db.execute("DELETE FROM requests WHERE file_id=?", (file_id,))
+                self._insert(file_id, session, bodies)
+                finish()
+        return dict(indexed=True, requests_added=len(session.exchanges), file_id=file_id)
 
-        return {"indexed": True, "requests_added": len(session.exchanges), "file_id": file_id}
-
-    async def _key_ids(
-        self, table: Literal["header_keys", "cookie_keys"], names: set[str]
-    ) -> dict[str, int]:
-        """Resolve normalized names in bulk within the file transaction."""
-        if not names:
-            return {}
-        conn = await self.db.connect()
-        await conn.executemany(
-            f"INSERT OR IGNORE INTO {table} (name, name_lower) VALUES (?, ?)",
-            ((name, name.lower()) for name in sorted(names)),
+    def _keys(self, kind: Literal["header", "cookie"], names: set[str]) -> dict[str, int]:
+        table = f"{kind}_keys"
+        keys = sorted(names)
+        self.db.executemany(
+            f"INSERT OR IGNORE INTO {table}(name,name_lower,public_name) VALUES(?,?,?)",
+            ((key, key.lower(), public_name(key)) for key in keys),
         )
-        cursor = await conn.execute(f"SELECT name, id FROM {table}")
-        return {name: key_id async for name, key_id in cursor if name in names}
+        ids = {}
+        for start in range(0, len(keys), 500):
+            batch = keys[start : start + 500]
+            placeholders = ",".join("?" * len(batch))
+            ids.update(
+                self.db.execute(
+                    f"SELECT name,id FROM {table} WHERE name IN ({placeholders})", batch
+                )
+            )
+        return ids
 
-    async def _bulk_insert(self, file_id: int, session: Session, bodies: BodyIndex) -> None:
-        if not session.exchanges:
-            return
-
-        header_names: set[str] = set()
-        cookie_names: set[str] = set()
-        cookies_data = {}
-
-        def rows() -> Iterator[tuple]:
-            # SQLite consumes this iterator on aiosqlite's worker thread. Only the
-            # current exchange needs its decoded bodies in memory.
-            for exchange in session.exchanges.values():
-                req, resp = exchange.request, exchange.response
-                host, port, path = _endpoint(exchange)
-                sent = _timestamp(req.first_ms)
-                received = _timestamp(exchange.response_ms)
-                duration = None
-                if sent is not None and received is not None and received >= sent:
-                    duration = received - sent
-                req_cookies = _parse_cookies_from_headers(req.headers)
-                resp_cookies = _parse_set_cookies(resp.headers)
-                cookies_data[exchange.id] = (req_cookies, resp_cookies)
-                header_names.update(name for name, _ in req.headers)
-                header_names.update(name for name, _ in resp.headers)
-                cookie_names.update(name for name, _ in req_cookies)
-                cookie_names.update(cookie["name"] for cookie in resp_cookies)
-                req_body = _body(bodies, exchange, FrameType.REQUEST_BODY)
-                resp_body = _body(bodies, exchange, FrameType.RESPONSE_BODY)
-                resp_type = resp.header("Content-Type")
-                yield (
+    def _insert(self, file_id: int, session: Session, bodies: BodyIndex) -> None:
+        exchanges = session.exchanges.values()
+        header_ids = self._keys(
+            "header",
+            {
+                name
+                for item in exchanges
+                for side in (item.request, item.response)
+                for name, _ in side.headers
+            },
+        )
+        cookies = {
+            item.id: (
+                _parse_cookies_from_headers(item.request.headers),
+                _parse_set_cookies(item.response.headers),
+            )
+            for item in exchanges
+        }
+        cookie_ids = self._keys(
+            "cookie",
+            {key for req, _ in cookies.values() for key, _ in req}
+            | {entry["name"] for _, resp in cookies.values() for entry in resp},
+        )
+        shapes = ShapeIndex(self.db)
+        reference_key = self.db.execute("SELECT key FROM reference_key").fetchone()[0]
+        for item in exchanges:
+            req, resp = item.request, item.response
+            host, port, path = _endpoint(item)
+            sent, received = _timestamp(req.first_ms), _timestamp(item.response_ms)
+            duration = None
+            if sent is not None and received is not None and received >= sent:
+                duration = received - sent
+            req_body = _body(bodies, item, FrameType.REQUEST_BODY)
+            resp_body = _body(bodies, item, FrameType.RESPONSE_BODY)
+            content_type = resp.header("Content-Type")
+            row_id = self.db.execute(
+                """INSERT INTO requests(
+                    file_id, original_request_id, method, url, host, path, status_code,
+                    req_timestamp, resp_timestamp, duration_ms, connection_id, port,
+                    req_content_type, resp_content_type, resp_content_category,
+                    req_body_size, resp_body_size, req_stored_encoding, resp_stored_encoding
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
                     file_id,
-                    exchange.id,
-                    exchange.method or None,
-                    exchange.url or None,
+                    item.id,
+                    item.method or None,
+                    item.url or None,
                     host,
                     path,
-                    exchange.status,
+                    item.status,
                     sent,
                     received,
                     duration,
-                    exchange.connection.id if exchange.connection else None,
+                    item.connection.id if item.connection else None,
                     port,
                     req.header("Content-Type"),
-                    resp_type,
-                    categorize_content_type(resp_type),
-                    _pairs_json(req.headers),
-                    _pairs_json(resp.headers),
-                    _pairs_json(req_cookies),
-                    json.dumps(resp_cookies),
-                    len(req_body),
-                    len(resp_body),
-                    req_body or None,
-                    resp_body or None,
-                    req_body[:500].decode("utf-8", "replace") if req_body else None,
-                    resp_body[:500].decode("utf-8", "replace") if resp_body else None,
+                    content_type,
+                    categorize_content_type(content_type),
+                    req_body.size,
+                    resp_body.size,
+                    req_body.stored_encoding,
+                    resp_body.stored_encoding,
+                ),
+            ).lastrowid
+            assert row_id is not None
+            safe = Projection(reference_key, row_id, sent, received)
+            projected = [None, None]
+            if req_body.size or resp_body.size:
+                self.db.execute(
+                    "INSERT INTO request_bodies VALUES (?,zeroblob(?),zeroblob(?))",
+                    (row_id, req_body.blob_size, resp_body.blob_size),
                 )
-
-        conn = await self.db.connect()
-        await conn.executemany(
-            """
-            INSERT INTO requests (
-                file_id, original_request_id, method, url, host, path, status_code,
-                req_timestamp, resp_timestamp, duration_ms, connection_id, port,
-                req_content_type, resp_content_type, resp_content_category,
-                req_headers_json, resp_headers_json, req_cookies_json, resp_cookies_json,
-                req_body_size, resp_body_size, req_body_blob, resp_body_blob,
-                req_body_preview, resp_body_preview
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            rows(),
-        )
-
-        # Get the mapping of original_request_id -> new db id
-        cursor = await conn.execute(
-            "SELECT id, original_request_id FROM requests WHERE file_id = ?", (file_id,)
-        )
-        id_mapping = {orig_id: db_id async for db_id, orig_id in cursor}
-
-        header_ids = await self._key_ids("header_keys", header_names)
-        cookie_ids = await self._key_ids("cookie_keys", cookie_names)
-        req_headers_batch = []
-        resp_headers_batch = []
-        req_cookies_batch = []
-        resp_cookies_batch = []
-
-        for orig_req_id, exchange in session.exchanges.items():
-            db_id = id_mapping[orig_req_id]
-            req_headers = exchange.request.headers
-            resp_headers = exchange.response.headers
-            req_cookies, resp_cookies_list = cookies_data[orig_req_id]
-
-            # Insert headers with normalized keys
-            for name, value in req_headers:
-                key_id = header_ids[name]
-                req_headers_batch.append((db_id, key_id, value))
-
-            for name, value in resp_headers:
-                key_id = header_ids[name]
-                resp_headers_batch.append((db_id, key_id, value))
-
-            # Insert cookies with normalized keys
-            for name, value in req_cookies:
-                key_id = cookie_ids[name]
-                req_cookies_batch.append((db_id, key_id, value))
-
-            for cookie in resp_cookies_list:
-                key_id = cookie_ids[cookie["name"]]
-                resp_cookies_batch.append(
-                    (
-                        db_id,
-                        key_id,
-                        cookie["value"],
-                        cookie.get("domain"),
-                        cookie.get("path"),
-                        cookie.get("expires"),
-                        cookie.get("http_only", False),
-                        cookie.get("secure", False),
-                        cookie.get("same_site"),
+                previews = []
+                for i, (side, prefix, body, message) in enumerate(
+                    (("request", "req", req_body, req), ("response", "resp", resp_body, resp))
+                ):
+                    sample = body.write(self.db, row_id, prefix, MAX_STRUCTURED_BYTES)
+                    previews.append(
+                        sample[:PREVIEW_BYTES].decode("utf-8", "replace") if sample else None
                     )
+                    projected[i] = safe.body(
+                        side,
+                        sample,
+                        body.size,
+                        message.header("Content-Type"),
+                        body.stored_encoding,
+                    )
+                self.db.execute("INSERT INTO request_previews VALUES (?,?,?)", (row_id, *previews))
+
+            for side, headers in (("request", req.headers), ("response", resp.headers)):
+                self.db.executemany(
+                    f"INSERT INTO {side}_headers VALUES (?,?,?,?,?,?)",
+                    (
+                        (row_id, i, header_ids[k], v, *safe.header_fields(k, v, side))
+                        for i, (k, v) in enumerate(headers)
+                    ),
                 )
-
-        # Insert headers and cookies
-        if req_headers_batch:
-            await conn.executemany(
-                "INSERT INTO request_headers (request_id, key_id, value) VALUES (?, ?, ?)",
-                req_headers_batch,
+            sent_cookies, received_cookies = cookies[item.id]
+            self.db.executemany(
+                "INSERT INTO request_cookies VALUES (?,?,?,?,?)",
+                (
+                    (
+                        row_id,
+                        i,
+                        cookie_ids[k],
+                        v,
+                        safe.reference(v, "request", "cookie." + public_name(k), prefix=True),
+                    )
+                    for i, (k, v) in enumerate(sent_cookies)
+                ),
             )
-
-        if resp_headers_batch:
-            await conn.executemany(
-                "INSERT INTO response_headers (request_id, key_id, value) VALUES (?, ?, ?)",
-                resp_headers_batch,
+            self.db.executemany(
+                "INSERT INTO response_cookies VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    (
+                        row_id,
+                        i,
+                        cookie_ids[c["name"]],
+                        c["value"],
+                        safe.reference(
+                            c["value"], "response", "cookie." + public_name(c["name"]), prefix=True
+                        ),
+                        c["domain"],
+                        c["path"],
+                        c["expires"],
+                        c["http_only"],
+                        c["secure"],
+                        c["same_site"],
+                    )
+                    for i, c in enumerate(received_cookies)
+                ),
             )
-
-        if req_cookies_batch:
-            await conn.executemany(
-                "INSERT INTO request_cookies (request_id, key_id, value) VALUES (?, ?, ?)",
-                req_cookies_batch,
-            )
-
-        if resp_cookies_batch:
-            await conn.executemany(
-                """
-                INSERT INTO response_cookies
-                (request_id, key_id, value, domain, path, expires, http_only, secure, same_site)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                resp_cookies_batch,
+            shapes.save(row_id, safe.shapes)
+            safe.save(
+                self.db,
+                method=item.method,
+                host=host,
+                url=item.url,
+                path=path,
+                content_types=(req.header("Content-Type"), content_type),
+                encodings=(req_body.stored_encoding, resp_body.stored_encoding),
+                bodies=tuple(projected),
+                has_cookies=bool(sent_cookies),
             )

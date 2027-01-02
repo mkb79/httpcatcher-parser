@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from tests.fixtures import EXAMPLE
+from tests.fixtures import AUTH_FLOW, EXAMPLE
 
 
 class CliTests(TestCase):
@@ -53,6 +53,31 @@ class CliTests(TestCase):
             (entry,) = har["log"]["entries"]
             self.assertEqual("postData" in entry["request"], bool(args))
             self.assertEqual("text" in entry["response"]["content"], bool(args))
+
+    def test_redaction_is_opt_in_and_does_not_change_the_capture(self):
+        self.path.write_bytes(AUTH_FLOW)
+        path = self.directory / "example.har"
+        self.assertEqual(self.invoke("hc_har", "--redact", "--include-payload").returncode, 2)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.invoke("hc_har", "--redact").returncode, 0)
+        self.assertNotIn("secret-", path.read_text())
+        log = json.loads(path.read_bytes())["log"]
+        first, second = log["entries"]
+        self.assertTrue(log["_redacted"])
+        self.assertEqual(first["response"]["cookies"], [{"name": "sid", "value": "[REDACTED]"}])
+        self.assertEqual(second["request"]["url"], "https://example.test/")
+        self.assertEqual(second["request"]["queryString"], [])
+        self.assertNotIn("postData", first["request"])
+        self.assertNotIn("text", first["response"]["content"])
+        self.assertEqual(self.invoke("hc_parser", "--redact", "--report-gaps").returncode, 0)
+        for output in self.directory.iterdir():
+            if output != self.path:
+                self.assertNotIn("secret-", output.read_text())
+                self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.invoke("hc_har", "--include-payload").returncode, 0)
+        self.assertIn("secret-cookie", path.read_text())
+        self.assertIn("secret-token", path.read_text())
+        self.assertEqual(self.path.read_bytes(), AUTH_FLOW)
 
     def test_neither_command_can_overwrite_its_input(self):
         self.path = self.path.rename(self.directory / "example.txt")

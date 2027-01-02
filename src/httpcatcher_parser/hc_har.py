@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 from .content import DEFAULT_MAX_DECODED_BYTES, ContentError, decode_content
 from .frames import DecodeError, Frame, FrameType, iter_frames
+from .privacy import private_opener, redact_fields, redact_url
 from .session import BodyIndex, Exchange, Message, Session
 
 try:
@@ -321,6 +322,7 @@ def har_from_session(
     session_path: str | Path,
     *,
     include_payload: bool = False,
+    redact: bool = False,
     decompress_response: bool = True,
     max_decoded_bytes: int = DEFAULT_MAX_DECODED_BYTES,
     allow_partial: bool = False,
@@ -328,6 +330,8 @@ def har_from_session(
     """Export HAR 1.2, optionally keeping decoded frames before the first error."""
     if max_decoded_bytes <= 0:
         raise ValueError("max_decoded_bytes must be positive")
+    if redact and include_payload:
+        raise ValueError("Redacted exports cannot include payloads")
     session = Session(keep_bodies=False)
     failure = None
     with Path(session_path).open("rb") as source:
@@ -342,6 +346,19 @@ def har_from_session(
                 raise
             failure = {"offset": error.offset, "message": str(error)}
         log = _build_log(session, bodies)
+    if redact:
+        for entry in log["entries"]:
+            request, response = entry["request"], entry["response"]
+            redact_fields(request)
+            redact_fields(response)
+            request["url"] = redact_url(request["url"])
+            request["queryString"] = []
+            request.pop("_requestTarget", None)
+            response["redirectURL"] = ""
+            response["statusText"] = ""
+            response["content"]["mimeType"] = ""
+            response["content"].pop("comment", None)
+        log["_redacted"] = True
     if failure:
         log["_decodeError"] = failure
     return {"log": log}
@@ -388,7 +405,11 @@ def main() -> None:
     parser.add_argument("session", type=Path, help="Binary session file")
     parser.add_argument("--outdir", type=Path, help="Output directory (default: result_<stem>)")
     parser.add_argument("--outfile", help="Output HAR filename (default: <stem>.har)")
-    parser.add_argument("--include-payload", action="store_true", help="Include stored bodies")
+    payload = parser.add_mutually_exclusive_group()
+    payload.add_argument("--include-payload", action="store_true", help="Include stored bodies")
+    payload.add_argument(
+        "--redact", action="store_true", help="Limit URLs to origins, mask fields and omit bodies"
+    )
     parser.add_argument("--no-decompress", action="store_true", help="Keep encoded response bodies")
     parser.add_argument(
         "--max-decoded-bytes",
@@ -413,12 +434,13 @@ def main() -> None:
         har = har_from_session(
             args.session,
             include_payload=args.include_payload,
+            redact=args.redact,
             decompress_response=not args.no_decompress,
             max_decoded_bytes=args.max_decoded_bytes,
             allow_partial=args.allow_partial,
         )
-        outdir.mkdir(parents=True, exist_ok=True)
-        with output.open("w", encoding="utf-8") as file:
+        outdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(output, "w", encoding="utf-8", opener=private_opener) as file:
             json.dump(har, file, ensure_ascii=False, indent=2, allow_nan=False)
             file.write("\n")
     except (DecodeError, OSError) as error:
