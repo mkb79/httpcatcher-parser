@@ -4,7 +4,7 @@ Inspect binary [HTTP Catcher](https://httpcatcher.com) sessions from Python or t
 
 This independent project is unaffiliated with HTTP Catcher.
 
-> **Privacy** — Sessions and reports can contain private URLs, addresses, authorization headers and cookies. Review exports before sharing them, even when bodies are excluded.
+> **Privacy** — Session files, the SQLite index and local CLI can expose complete credentials. MCP masks values and supports [tracing references](CLAUDE_DESKTOP_SETUP.md#trace-a-reference). Use [`--redact`](#sharing-results) when preparing an export for review. Check it before sharing.
 
 ## Quick start
 
@@ -20,7 +20,7 @@ To install both commands as tools from Git, run `uv tool install git+https://git
 ## Inspect a session
 
 ```text
-hc-parser SESSION [--outdir DIR] [--report-gaps] [--min-gap-bytes N]
+hc-parser SESSION [--outdir DIR] [--report-gaps] [--min-gap-bytes N] [--redact]
 ```
 
 The inspector reads the file prefix, then advances by the eight-byte header and declared payload length of each frame. It keeps body sizes and transfer totals separately and discards body chunks after counting them. Its timings span all recorded events, including tunnel traffic. See the [binary format reference](Specification.md) for field layouts.
@@ -37,7 +37,7 @@ An invalid prefix, unknown frame type, length mismatch or truncated frame stops 
 ## Export HAR
 
 ```text
-hc-har SESSION [--outdir DIR] [--outfile NAME] [--include-payload]
+hc-har SESSION [--outdir DIR] [--outfile NAME] [--include-payload | --redact]
                [--no-decompress] [--max-decoded-bytes N] [--allow-partial]
 ```
 
@@ -62,6 +62,43 @@ Bodies are excluded by default. Use `--include-payload` to include them. Form fi
 The exporter indexes body offsets and reads the required bytes in file order after collecting headers. It supports gzip, x-gzip, deflate and Brotli, with up to 16 layers. Each layer has a 64 MiB decoded output limit per response. Override it with `--max-decoded-bytes N`. Metadata exports count decoded bytes incrementally. The limit applies to decompression only. Including payloads can still require memory proportional to the complete HAR.
 
 When decoding is disabled with `--no-decompress`, fails or exceeds the limit, `content.comment` explains why `content.size` reports the encoded byte count. The exporter omits `content.compression` and preserves the original bytes in `content._encodedBodyBase64` when payloads are requested.
+
+## Optional MCP server
+
+The `mcp` extra adds a local SQLite index and a stdio server for [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover). Clients must send protocol metadata on each request. Handshake-only clients are unsupported. The inspector and HAR exporter work without this extra.
+
+```bash
+uv run --extra mcp hc-mcp init
+uv run --extra mcp hc-mcp files add example.session
+uv run --extra mcp hc-mcp search --method POST --format json
+uv run --extra mcp hc-mcp details 1 --level headers
+uv run --extra mcp hc-mcp server
+```
+
+Use the database ID from a search result for `details`. The server communicates over standard input and output. See the [client setup and tool reference](CLAUDE_DESKTOP_SETUP.md) for a configuration example.
+
+The default data directory is `~/.http_catcher`. To select another location, put `--data-dir DIR` before the subcommand every time. `files add` copies the session by default. Protect the database like the original capture. Keep the sessions in place. Bodies of at least 4 MiB without a `Content-Encoding` header are read from the original frames. Smaller and encoded bodies stay in SQLite.
+
+The index uses schema 5. For an incompatible database, [build a separate index from the managed session files](ASYNC_IMPLEMENTATION.md#rebuild-an-index). On a current database, use `files reindex --all` to refresh tracked files in place. Reindexing preserves file IDs and replaces request IDs. If a file moves, use `files relocate FILE_ID NEW_PATH` to verify its contents and keep both file and request IDs. See the [import and recovery guide](CLAUDE_DESKTOP_SETUP.md) for duplicate handling and partial moves.
+
+### Analyze a capture with MCP
+
+Start with `list_endpoints` to see masked routes, request counts and observed authentication signals. Use `search_requests` to find examples by connection, status, duration, body size, JSON field or reference. `get_timeline` shows nearby traffic, and `trace_request` links earlier responses to later requests with matching references. These observations can suggest dependencies without proving them.
+
+Use `get_body_schema` to examine JSON field types and optional fields without values. `compare_requests` highlights changes across two or more exchanges. See the [tool reference and examples](CLAUDE_DESKTOP_SETUP.md#tool-reference) for limits and filter semantics.
+
+## Sharing results
+
+The local CLI shows original values unless you pass `--redact`. MCP always uses a separate masked representation. Its search filters, previews and byte offsets operate on the masked text. Use `trace_secret` to follow an observed value from a response to later requests. There is no MCP option to reveal the original.
+
+```bash
+uv run hc-har example.session --redact --outfile review.har
+uv run --extra mcp hc-mcp details 1 --format json --redact
+```
+
+In `hc-parser` metrics, `hc-har`, `hc-mcp search` and `hc-mcp details`, the flag reduces absolute URLs to their origin and replaces other targets with `/`. HAR and detail exports preserve header and cookie names, mask values, and omit cookie attributes and bodies. A redacted HAR sets `log._redacted` to true and clears query parameters and redirects. The flag is incompatible with `--include-payload` and `--full-body`.
+
+Hosts, IP addresses, field names, timestamps and sizes can still identify people or systems. Review them before sharing. On POSIX, the tools create data and output directories with mode `0700` and new database files, session copies and report files with mode `0600`. Existing permissions are preserved. When redirecting console output to a file, use a private directory or set `umask 077` in the shell.
 
 ## Python API
 

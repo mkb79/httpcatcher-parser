@@ -4,20 +4,19 @@ import argparse
 import base64
 import json
 import re
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.message import Message as MimeMessage
 from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError, version
 from ipaddress import ip_address
 from pathlib import Path
-from typing import BinaryIO
 from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
-from .content import BLOCK_SIZE, DEFAULT_MAX_DECODED_BYTES, ContentError, decode_content
+from .content import DEFAULT_MAX_DECODED_BYTES, ContentError, decode_content
 from .frames import DecodeError, Frame, FrameType, iter_frames
-from .session import Exchange, Message, Session
+from .privacy import private_opener, redact_fields, redact_url
+from .session import BodyIndex, Exchange, Message, Session
 
 try:
     _VERSION = version("httpcatcher-parser")
@@ -38,11 +37,10 @@ def _iso(ts_ms: int | None) -> str | None:
 class _Bodies:
     """Index the frame ranges and fetch requested chunks in recorded order."""
 
-    source: BinaryIO
+    data: BodyIndex
     include_payload: bool
     decompress: bool
     limit: int
-    ranges: dict[tuple[int, FrameType], list[tuple[int, int]]] = field(default_factory=dict)
 
     def index(self, frame: Frame, exchange: Exchange) -> None:
         if not self.include_payload:
@@ -52,18 +50,7 @@ class _Bodies:
             response = exchange.response
             if response.header_size and not response.header("Content-Encoding"):
                 return
-        key = (frame.id, frame.type)
-        self.ranges.setdefault(key, []).append((frame.end - frame.length, frame.length))
-
-    def chunks(self, identifier: int, kind: FrameType) -> Iterator[bytes]:
-        for offset, length in self.ranges.get((identifier, kind), []):
-            self.source.seek(offset)
-            while length:
-                block = self.source.read(min(length, BLOCK_SIZE))
-                if not block:
-                    raise OSError("Session was truncated during export")
-                yield block
-                length -= len(block)
+        self.data.add(frame)
 
 
 def _payload(data: bytes, mime: str, *, request: bool = False) -> dict:
@@ -217,7 +204,9 @@ def _request(exchange: Exchange, url: str, bodies: _Bodies) -> dict:
         result["postData"] = {
             "mimeType": mime,
             **_payload(
-                b"".join(bodies.chunks(exchange.id, FrameType.REQUEST_BODY)), mime, request=True
+                b"".join(bodies.data.chunks(exchange.id, FrameType.REQUEST_BODY)),
+                mime,
+                request=True,
             ),
         }
     return result
@@ -230,8 +219,8 @@ def _content(exchange: Exchange, size: int, bodies: _Bodies) -> dict:
     if size <= 0:
         return content
 
-    encoding = ", ".join(v for k, v in response.headers if k.lower() == "content-encoding")
-    chunks = bodies.chunks(exchange.id, FrameType.RESPONSE_BODY)
+    encoding = response.content_encoding
+    chunks = bodies.data.chunks(exchange.id, FrameType.RESPONSE_BODY)
     if encoding:
         try:
             if not bodies.decompress:
@@ -244,7 +233,7 @@ def _content(exchange: Exchange, size: int, bodies: _Bodies) -> dict:
         except ContentError as error:
             content["comment"] = f"{error}. Size is the encoded byte count."
             if bodies.include_payload and response.body_size:
-                original = b"".join(bodies.chunks(exchange.id, FrameType.RESPONSE_BODY))
+                original = b"".join(bodies.data.chunks(exchange.id, FrameType.RESPONSE_BODY))
                 content["_encodedBodyBase64"] = base64.b64encode(original).decode("ascii")
             return content
         content["size"] = decoded_size
@@ -333,6 +322,7 @@ def har_from_session(
     session_path: str | Path,
     *,
     include_payload: bool = False,
+    redact: bool = False,
     decompress_response: bool = True,
     max_decoded_bytes: int = DEFAULT_MAX_DECODED_BYTES,
     allow_partial: bool = False,
@@ -340,10 +330,12 @@ def har_from_session(
     """Export HAR 1.2, optionally keeping decoded frames before the first error."""
     if max_decoded_bytes <= 0:
         raise ValueError("max_decoded_bytes must be positive")
+    if redact and include_payload:
+        raise ValueError("Redacted exports cannot include payloads")
     session = Session(keep_bodies=False)
     failure = None
     with Path(session_path).open("rb") as source:
-        bodies = _Bodies(source, include_payload, decompress_response, max_decoded_bytes)
+        bodies = _Bodies(BodyIndex(source), include_payload, decompress_response, max_decoded_bytes)
         try:
             for frame in iter_frames(source):
                 session.add(frame)
@@ -354,6 +346,19 @@ def har_from_session(
                 raise
             failure = {"offset": error.offset, "message": str(error)}
         log = _build_log(session, bodies)
+    if redact:
+        for entry in log["entries"]:
+            request, response = entry["request"], entry["response"]
+            redact_fields(request)
+            redact_fields(response)
+            request["url"] = redact_url(request["url"])
+            request["queryString"] = []
+            request.pop("_requestTarget", None)
+            response["redirectURL"] = ""
+            response["statusText"] = ""
+            response["content"]["mimeType"] = ""
+            response["content"].pop("comment", None)
+        log["_redacted"] = True
     if failure:
         log["_decodeError"] = failure
     return {"log": log}
@@ -400,7 +405,11 @@ def main() -> None:
     parser.add_argument("session", type=Path, help="Binary session file")
     parser.add_argument("--outdir", type=Path, help="Output directory (default: result_<stem>)")
     parser.add_argument("--outfile", help="Output HAR filename (default: <stem>.har)")
-    parser.add_argument("--include-payload", action="store_true", help="Include stored bodies")
+    payload = parser.add_mutually_exclusive_group()
+    payload.add_argument("--include-payload", action="store_true", help="Include stored bodies")
+    payload.add_argument(
+        "--redact", action="store_true", help="Limit URLs to origins, mask fields and omit bodies"
+    )
     parser.add_argument("--no-decompress", action="store_true", help="Keep encoded response bodies")
     parser.add_argument(
         "--max-decoded-bytes",
@@ -425,12 +434,13 @@ def main() -> None:
         har = har_from_session(
             args.session,
             include_payload=args.include_payload,
+            redact=args.redact,
             decompress_response=not args.no_decompress,
             max_decoded_bytes=args.max_decoded_bytes,
             allow_partial=args.allow_partial,
         )
-        outdir.mkdir(parents=True, exist_ok=True)
-        with output.open("w", encoding="utf-8") as file:
+        outdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(output, "w", encoding="utf-8", opener=private_opener) as file:
             json.dump(har, file, ensure_ascii=False, indent=2, allow_nan=False)
             file.write("\n")
     except (DecodeError, OSError) as error:

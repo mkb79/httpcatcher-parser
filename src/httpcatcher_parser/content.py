@@ -1,4 +1,4 @@
-"""Bounded streaming HTTP content decoding for the HAR exporter."""
+"""Bounded streaming HTTP content decoding."""
 
 import zlib
 from collections.abc import Iterable, Iterator

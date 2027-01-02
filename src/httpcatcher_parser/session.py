@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import quote_from_bytes
 
+from .content import BLOCK_SIZE
 from .frames import (
     ConnectionClosed,
     ConnectionSetup,
@@ -23,6 +25,15 @@ def _elapsed(start: int | None, end: int | None) -> int | None:
     if start is None or end is None or end < start:
         return None
     return end - start
+
+
+def decode_target(value: str) -> str:
+    # Header parsing uses Latin-1 as a reversible mapping of the wire bytes.
+    raw = value.encode("latin-1")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return quote_from_bytes(raw, safe=":/?#[]@!$&'()*+,;=%")
 
 
 def _status_code(line: str) -> int | None:
@@ -79,6 +90,29 @@ class Connection:
 
 
 @dataclass(slots=True)
+class BodyIndex:
+    """Locate stored bodies in a seekable session without keeping them in memory."""
+
+    source: BinaryIO
+    ranges: dict[tuple[int, FrameType], list[tuple[int, int]]] = field(default_factory=dict)
+
+    def add(self, frame: Frame) -> None:
+        if frame.type in (FrameType.REQUEST_BODY, FrameType.RESPONSE_BODY):
+            key = (frame.id, frame.type)
+            self.ranges.setdefault(key, []).append((frame.end - frame.length, frame.length))
+
+    def chunks(self, identifier: int, kind: FrameType) -> Iterator[bytes]:
+        for offset, length in self.ranges.get((identifier, kind), []):
+            self.source.seek(offset)
+            while length:
+                block = self.source.read(min(length, BLOCK_SIZE))
+                if not block:
+                    raise OSError("Session was truncated while reading a body")
+                yield block
+                length -= len(block)
+
+
+@dataclass(slots=True)
 class Message:
     """One HTTP direction, with independent storage and transfer accounting."""
 
@@ -120,6 +154,10 @@ class Message:
         name = name.lower()
         return next((v for k, v in self.headers if k.lower() == name), None)
 
+    @property
+    def content_encoding(self) -> str:
+        return ", ".join(v for k, v in self.headers if k.lower() == "content-encoding")
+
     def record(self, event: TransferEvent) -> None:
         if self.first_ms is None:
             self.first_ms = event.event_ms
@@ -144,12 +182,7 @@ class Exchange:
 
     @property
     def target(self) -> str:
-        # Header parsing uses Latin-1 as a reversible mapping of the wire bytes.
-        raw = self.request.start_line.partition(" ")[2].partition(" ")[0].encode("latin-1")
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return quote_from_bytes(raw, safe=":/?#[]@!$&'()*+,;=%")
+        return decode_target(self.request.start_line.partition(" ")[2].partition(" ")[0])
 
     @property
     def url(self) -> str:
@@ -164,14 +197,20 @@ class Exchange:
     def status(self) -> int | None:
         return _status_code(self.response.start_line)
 
+    @property
+    def response_ms(self) -> int | None:
+        """First receive event for the final response, excluding interim responses."""
+        if self.response.total_header_size > self.response.header_size:
+            return self.response.first_final_ms
+        return self.response.first_ms
+
     def transfer_timings(self, *, http_only: bool = False) -> dict[str, int | None]:
         """Measure either the complete event stream or the HTTP exchange alone."""
         sent = self.request.last_ms
         first = self.response.first_ms
         last = self.response.last_ms
         if http_only:
-            if self.response.total_header_size > self.response.header_size:
-                first = self.response.first_final_ms
+            first = self.response_ms
             if self.status == 101 or (self.method == "CONNECT" and 200 <= (self.status or 0) < 300):
                 sent = self.request.first_ms
                 last = first
